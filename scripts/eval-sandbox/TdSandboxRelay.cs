@@ -49,22 +49,29 @@ public static class TdSandboxRelay {
     try { child.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
   }
 
+  // Says on stderr why the relay itself returns 96, so it can't be mistaken for a child's own exit code.
+  static int JobFailure(string why) {
+    Console.Error.WriteLine("relay: " + why + " (Win32 error " + Marshal.GetLastWin32Error() + ")");
+    return 96;
+  }
+
   // Returns the child's exit code; 96 when the child could not be put in the job (it is killed before it was told to go on).
   public static int Run(ProcessStartInfo info) {
     IntPtr job = CreateJobObject(IntPtr.Zero, null);
-    if (job == IntPtr.Zero) return 96;
+    if (job == IntPtr.Zero) return JobFailure("could not create the job object");
     var limits = new ExtendedLimits();
     limits.Basic.LimitFlags = KillOnJobClose;
-    if (!SetInformationJobObject(job, ExtendedLimitInformation, ref limits, Marshal.SizeOf(typeof(ExtendedLimits)))) return 96;
+    if (!SetInformationJobObject(job, ExtendedLimitInformation, ref limits, Marshal.SizeOf(typeof(ExtendedLimits)))) return JobFailure("could not set kill-on-close on the job object");
     Process child = Process.Start(info);
     bool inJob;
     if (!AssignProcessToJobObject(job, child.Handle) || !IsProcessInJob(child.Handle, job, out inJob) || !inJob) {
+      int failure = JobFailure("could not put the child in the job object; it was killed");
       Kill(child);
-      return 96;
+      return failure;
     }
     Stream childIn = child.StandardInput.BaseStream;
     byte[] go = Encoding.ASCII.GetBytes(JobConfirmation + "\n");
-    try { childIn.Write(go, 0, go.Length); childIn.Flush(); } catch (IOException) { Kill(child); return 96; }
+    try { childIn.Write(go, 0, go.Length); childIn.Flush(); } catch (IOException) { Kill(child); return JobFailure("could not send the job confirmation; the child was killed"); }
     Pump(Console.OpenStandardInput(), childIn, true);
     Thread output = Pump(child.StandardOutput.BaseStream, Console.OpenStandardOutput(), false);
     Thread errors = Pump(child.StandardError.BaseStream, Console.OpenStandardError(), false);

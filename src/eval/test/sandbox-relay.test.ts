@@ -116,9 +116,9 @@ describe('relay and job object (same-user children only)', { skip: !windows && '
     const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64');
     const domain = process.env.USERDOMAIN ?? 'X';
     const header = { target: { kind: 'script', script: 'teardown.mjs', args: ['--account', me, '--plan', '--from-stdin'] }, env: {}, expect: { account: me } };
-    // If a BOM or the confirmation leaked through, the first row would not start with a quote and 101 would be missing.
-    const tasklist = `"node.exe","101","Console","1","1 K","Running","${domain}\\${me}","0:00:00","N/A"\r\n"node.exe","102","Console","1","1 K","Running","${domain}\\${me}","0:00:00","N/A"\r\n`;
-    const r = relay(path.join(RUNTIME_SCRIPTS_DIR, 'stage2.mjs'), b64(header), tasklist);
+    // If a BOM or the confirmation leaked through, the listing would not parse (teardown exits 99) and 101 would be missing.
+    const listing = `${JSON.stringify([101, 102].map((pid) => ({ pid, ppid: 7, created: '2026-12-14T20:00:00.0000000Z', name: 'node.exe', owner: `${domain}\\${me}` })))}\r\n`;
+    const r = relay(path.join(RUNTIME_SCRIPTS_DIR, 'stage2.mjs'), b64(header), listing);
     const { code, stdout, stderr } = await r.done;
     assert.equal(code, 0, stderr);
     assert.equal(parseIdentityLine(stderr.split(/\r?\n/).find((l) => l.startsWith('TD-SANDBOX-IDENTITY')) ?? '')?.username, me);

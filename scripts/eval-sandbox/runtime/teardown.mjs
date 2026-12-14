@@ -2,45 +2,88 @@
 // stage2.mjs), so Windows itself limits it to the account's own processes. It also refuses to run
 // under any other account than --account, or (when ending processes) under a token that contains
 // Administrators, or outside stage2.mjs, so it can never end the developer's processes.
-//   teardown.mjs --account <name>                 end the account's processes (not itself or its parent)
+//   teardown.mjs --account <name>                 end the account's processes (not itself or its own helpers)
 //   teardown.mjs --account <name> --plan          only list what it would end
-//   ... --plan --from-stdin                        read `tasklist /V /FO CSV /NH` output from stdin (tests)
+//   ... --plan --from-stdin                        read a process listing (LIST_SCRIPT's JSON) from stdin (tests)
 // Prints one JSON line. Only Node built-ins.
-import { execFileSync } from 'node:child_process';
+//
+// Its own helpers never count as leftovers, but only when that is demonstrable from ONE listing that
+// gives every process's PID, parent PID, creation time, image and owner (Win32_Process): this process
+// and its stage2 parent; the listing helper itself, by its exact PID; children of this process or of
+// that helper created after their parent (helpers spawned with windowsHide bring their own
+// conhost.exe); and the conhost.exe of stage2's console, created after stage2. An image name alone
+// never excludes anything, so a leftover tasklist.exe or conhost.exe of the account is still counted.
+// A listing that fails or can't be parsed makes the result unverified (no "remaining" count), never 0.
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SYSTEM32 = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
+const POWERSHELL = path.join(SYSTEM32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
-function parseCsvLine(line) {
-  const fields = [];
-  let field = '';
-  let quoted = false;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (quoted) {
-      if (c === '"' && line[i + 1] === '"') { field += '"'; i++; } else if (c === '"') quoted = false; else field += c;
-    } else if (c === '"') quoted = true;
-    else if (c === ',') { fields.push(field); field = ''; } else field += c;
+/** Every process with its parent, creation time (UTC), image and owner ("" when Windows doesn't say), as one JSON array. */
+export const LIST_SCRIPT = String.raw`$rows = foreach ($p in Get-CimInstance Win32_Process) {
+  $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
+  [pscustomobject]@{ pid = [int]$p.ProcessId; ppid = [int]$p.ParentProcessId; created = $(if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') } else { '' }); name = [string]$p.Name; owner = $(if ($o -and $o.ReturnValue -eq 0) { "$($o.Domain)\$($o.User)" } else { '' }) }
+}
+ConvertTo-Json -InputObject @($rows) -Compress`;
+
+/** The listing's rows, or null when it is not exactly an array of well-formed rows (fail closed). */
+export function parseListing(text) {
+  let value;
+  try {
+    value = JSON.parse(String(text).replace(/^\uFEFF/, '').trim());
+  } catch {
+    return null;
   }
-  fields.push(field);
-  return fields;
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const rows = [];
+  for (const r of value) {
+    if (!r || typeof r !== 'object') return null;
+    const { pid, ppid, created, name, owner } = r;
+    if (!Number.isInteger(pid) || pid < 0 || !Number.isInteger(ppid) || ppid < 0 || typeof name !== 'string' || typeof owner !== 'string' || typeof created !== 'string') return null;
+    const time = created === '' ? null : Date.parse(created);
+    if (time !== null && Number.isNaN(time)) return null;
+    rows.push({ pid, ppid, created: time, name, owner });
+  }
+  return rows;
 }
 
-/** `tasklist /V /FO CSV /NH` rows: image, PID, session name, session#, memory, status, user name, CPU time, window title. */
-function parseTasklist(text) {
-  return text.split(/\r?\n/).filter((l) => l.startsWith('"')).map(parseCsvLine).filter((f) => f.length >= 7).map((f) => ({ image: f[0], pid: Number(f[1]), user: f[6] }));
+/**
+ * PIDs of this teardown's own processes, demonstrable from the listing (see the header): self and
+ * parent; the listing helper, by its PID, when its parent is self; children of self or of that
+ * helper created after their parent; conhost.exe children of the parent created after it.
+ */
+export function selfOwned(rows, { self, parent, helper }) {
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const owned = new Set([self, parent]);
+  const helpers = new Set();
+  if (helper !== null && helper !== undefined && byPid.get(helper)?.ppid === self) helpers.add(helper);
+  for (const h of helpers) owned.add(h);
+  const after = (child, parentPid) => {
+    const p = byPid.get(parentPid);
+    return p !== undefined && p.created !== null && child.created !== null && child.created >= p.created;
+  };
+  for (const r of rows) {
+    if ((r.ppid === self || helpers.has(r.ppid)) && after(r, r.ppid)) owned.add(r.pid);
+    else if (r.name.toLowerCase() === 'conhost.exe' && r.ppid === parent && after(r, parent)) owned.add(r.pid);
+  }
+  return owned;
 }
 
-/** Exactly the account's processes (by full user name), never the excluded ones (this process, its parent). */
-function selectTargets(rows, user, exclude) {
+/** Exactly the account's processes (by full owner name), minus this teardown's own. */
+export function selectTargets(rows, user, owned) {
   const want = user.toLowerCase();
-  return rows.filter((r) => Number.isInteger(r.pid) && r.pid > 0 && r.user.toLowerCase() === want && !exclude.includes(r.pid)).map((r) => r.pid);
+  return rows.filter((r) => r.pid > 0 && r.owner.toLowerCase() === want && !owned.has(r.pid)).map((r) => r.pid);
 }
 
-function list(user) {
-  return parseTasklist(execFileSync(path.join(SYSTEM32, 'tasklist.exe'), ['/V', '/FO', 'CSV', '/NH', '/FI', `USERNAME eq ${user}`], { encoding: 'utf8', windowsHide: true, timeout: 30_000 }));
+/** One listing taken by one helper; its PID is known exactly because this process started it. */
+export function listProcesses() {
+  const r = spawnSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', LIST_SCRIPT], { encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+  if (r.error || r.status !== 0) return { rows: null, helper: r.pid ?? null };
+  return { rows: parseListing(r.stdout), helper: r.pid ?? null };
 }
 
 function main() {
@@ -55,9 +98,10 @@ function main() {
   if (!account || !/^[A-Za-z][A-Za-z0-9-]{1,19}$/.test(account)) out({ refused: 'account' }, 90);
   if (own.toLowerCase() !== account.toLowerCase()) out({ refused: 'identity' }, 97);
   const user = `${process.env.USERDOMAIN ?? os.hostname()}\\${own}`;
-  const exclude = [process.pid, process.ppid];
-  const rows = argv.includes('--from-stdin') ? parseTasklist(readFileSync(0, 'utf8')) : list(own);
-  const targets = selectTargets(rows, user, exclude);
+  const ids = { self: process.pid, parent: process.ppid };
+  const first = argv.includes('--from-stdin') ? { rows: parseListing(readFileSync(0, 'utf8')), helper: null } : listProcesses();
+  if (!first.rows) out({ user, unverified: 'the process listing failed or is malformed; ownership cannot be established' }, 99);
+  const targets = selectTargets(first.rows, user, selfOwned(first.rows, { ...ids, helper: first.helper }));
   if (argv.includes('--plan')) out({ user, plan: targets }, 0);
   // Ending processes is only for a child of stage2.mjs, which sets this marker.
   if (process.env.TD_SANDBOX_STAGE2 !== '1') out({ refused: 'not-stage2' }, 96);
@@ -74,8 +118,13 @@ function main() {
       // Already gone, or not ours: counted below as remaining if it still exists.
     }
   }
-  const remaining = selectTargets(list(own), user, exclude).length;
+  const second = listProcesses();
+  if (!second.rows) out({ user, selected: targets.length, killed, unverified: 'the second process listing failed or is malformed; leftovers cannot be counted' }, 99);
+  const remaining = selectTargets(second.rows, user, selfOwned(second.rows, { ...ids, helper: second.helper })).length;
   out({ user, selected: targets.length, killed, remaining }, remaining === 0 ? 0 : 1);
 }
 
-main();
+// Run only as a script (stage2 starts it); tests import the pure functions above.
+// (Windows paths compare case-insensitively: the module URL carries the on-disk casing.)
+const invoked = process.argv[1] ? path.resolve(process.argv[1]) : '';
+if (invoked !== '' && invoked.toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) main();

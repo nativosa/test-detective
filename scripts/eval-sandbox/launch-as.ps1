@@ -90,6 +90,11 @@ $info.RedirectStandardError = $true
 try { $code = [TdSandboxRelay]::Run($info) } catch {
   $reason = $_.Exception
   while ($reason.InnerException) { $reason = $reason.InnerException }
-  Stop-Launch "Could not start the evaluation process as $($request.account): $($reason.Message)" 92
+  # The Windows error code tells a service, logon, profile or working-directory failure apart.
+  $win32 = if ($reason -is [System.ComponentModel.Win32Exception]) { " (Win32 error $($reason.NativeErrorCode))" } else { '' }
+  Stop-Launch "Could not start the evaluation process as $($request.account): $($reason.Message)$win32" 92
 }
+# A non-zero code here is the evaluation process's own (or the relay's 96), never this script's:
+# say so, so a child that exits 90 or 92 is not mistaken for a launcher refusal.
+if ($code -ne 0) { [Console]::Error.WriteLine("launch-as: the evaluation process exited with code $code") }
 exit $code

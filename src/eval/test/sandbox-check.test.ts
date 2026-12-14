@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { aliasVariants, defaultJunctionVariants, evaluateCheck, judgeAttempt, judgeToken, observedToken, parseProbeOutput, plannedAttemptIds, prepareCheck, probePayload, verdictExitCode } from '../sandbox/check.ts';
 import type { Attempt, ProbeIdentity, ProbeReport, ProbeResult, TokenGroup } from '../sandbox/check.ts';
 import { RestrictedLaunchError } from '../sandbox/launcher.ts';
-import { accountCheckSetup, acquireSandboxLock, launchItem, runSelfCheck } from '../sandbox/run-check.ts';
+import { accountCheckSetup, acquireSandboxLock, launchItem, outputItem, runSelfCheck } from '../sandbox/run-check.ts';
 import type { ShortPathLookup } from '../workspace.ts';
 import { tempDir } from './helpers.ts';
 
@@ -296,6 +296,17 @@ describe('token and launch outcomes', () => {
     assert.equal(launchItem('launch-probe', new RestrictedLaunchError('no identity handshake in time', false)).status, 'inconclusive');
     assert.equal(launchItem('launch-probe', new Error('spawn failed')).status, 'inconclusive');
     assert.equal(evaluateCheck(attempts, allDenied(), EXPECT, TEARDOWN, [launchItem('launch-teardown', new RestrictedLaunchError('x', true))]).verdict, 'BLOCKER');
+  });
+
+  test('a refused launch or a missing report carries the captured stderr into the report; nothing is silently dropped', () => {
+    const item = launchItem('launch-probe', new RestrictedLaunchError('launcher exited (92) before the handshake: launcher: …; Win32 error 1058', false, ['launch-as: Could not start … (Win32 error 1058)']));
+    assert.equal(item.status, 'inconclusive');
+    assert.match(item.detail, /Win32 error 1058 \| stderr: launch-as: Could not start … \(Win32 error 1058\)$/);
+    assert.equal(launchItem('launch-probe', new RestrictedLaunchError('x', false)).detail, 'Restricted launch refused: x', 'no stderr: no suffix');
+    assert.deepEqual(outputItem('teardown-report', 'teardown could not verify leftovers: listing malformed', ['stage2 says hi']), { id: 'teardown-report', status: 'inconclusive', detail: 'teardown could not verify leftovers: listing malformed | stderr: stage2 says hi' });
+    assert.match(outputItem('probe-output', 'the probe ran but printed no valid report', []).detail, /nothing on stderr$/);
+    // An unverified teardown keeps the check INCONCLUSIVE, never PASS.
+    assert.equal(evaluateCheck(attempts, allDenied(), EXPECT, null, [outputItem('teardown-report', 'unverified', [])]).verdict, 'INCONCLUSIVE');
   });
 
   test('one sandbox session at a time (teardown would end a concurrent one); a stale lock is replaced; release removes only its own lock', async (t) => {

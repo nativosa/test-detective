@@ -185,7 +185,27 @@ export async function runSelfCheck(options: { shortPaths: ShortPathLookup; paren
 /** A refused launch as a check item: a wrong identity is a BLOCKER, anything else (no start, timeout) inconclusive. */
 export function launchItem(id: string, error: unknown): CheckItem {
   const wrongIdentity = error instanceof RestrictedLaunchError && error.identity;
-  return { id, status: wrongIdentity ? 'fail' : 'inconclusive', detail: error instanceof Error ? error.message : String(error) };
+  const detail = error instanceof Error ? error.message : String(error);
+  // The launcher's and the child's stderr (sanitized and bounded by launcher.ts) say why.
+  const diagnostics = error instanceof RestrictedLaunchError ? error.diagnostics : [];
+  return { id, status: wrongIdentity ? 'fail' : 'inconclusive', detail: diagnostics.length > 0 ? `${detail} | stderr: ${diagnostics.join(' / ')}` : detail };
+}
+
+type TeardownLine = Partial<TeardownReport> & { unverified?: unknown; refused?: unknown };
+/** teardown.mjs's JSON line, or null when there is none or it isn't JSON. */
+function parseTeardownLine(line: string | undefined): TeardownLine | null {
+  if (!line) return null;
+  try {
+    const value: unknown = JSON.parse(line);
+    return value !== null && typeof value === 'object' ? (value as TeardownLine) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** An inconclusive item for a process that ran but left no usable report, with its stderr. */
+export function outputItem(id: string, why: string, diagnostics: string[]): CheckItem {
+  return { id, status: 'inconclusive', detail: diagnostics.length > 0 ? `${why} | stderr: ${diagnostics.join(' / ')}` : `${why}; nothing on stderr` };
 }
 
 /**
@@ -226,13 +246,17 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
       else await exec(path.join(host.systemRoot, 'System32', 'icacls.exe'), [workspace, '/grant', `${host.computer}\\${config.group}:(OI)(CI)RX`], { windowsHide: true });
       const prepared = await prepareCheck(seams.checkSetup ? seams.checkSetup(workspace) : accountCheckSetup({ repoRoot: REPO_ROOT, temp: tmpdir(), profile: homedir(), runtime, workspace }, options.shortPaths));
       try {
-        const run = async (script: 'probe.mjs' | 'teardown.mjs', args: string[]) => {
-          if (seams.runScript) return seams.runScript(script, args, workspace);
+        const run = async (script: 'probe.mjs' | 'teardown.mjs', args: string[]): Promise<{ stdout: string; diagnostics: string[] }> => {
+          if (seams.runScript) return { stdout: await seams.runScript(script, args, workspace), diagnostics: [] };
           const launched = launchRestricted(config, host, { target: { kind: 'script', script, args }, env: {}, expect: { account: config.account } }, workspace, { spawn: options.spawn });
           const output = collect(launched.child, 120_000);
           launched.child.stdin.end();
           await launched.identity;
-          return (await output).stdout;
+          const { stdout } = await output;
+          // A second, different identity after the handshake: the output can't be trusted (a wrong identity is a BLOCKER).
+          const late = launched.lateIdentityProblems();
+          if (late.length > 0) throw new RestrictedLaunchError(late.join('; '), true, launched.diagnostics());
+          return { stdout, diagnostics: launched.diagnostics() };
         };
         const extra: CheckItem[] = [];
         let probe: ProbeReport | null = null;
@@ -244,14 +268,21 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
         const clashes = duplicateIds(attempts);
         if (clashes.length > 0) throw new Error(`Check attempts need unique IDs; duplicated: ${clashes.join(', ')}.`);
         try {
-          probe = parseProbeOutput(await run('probe.mjs', [probePayload(attempts, [homedir(), developer.username])]));
+          const ran = await run('probe.mjs', [probePayload(attempts, [homedir(), developer.username])]);
+          probe = parseProbeOutput(ran.stdout);
+          if (!probe) extra.push(outputItem('probe-output', 'the probe ran but printed no valid report', ran.diagnostics));
         } catch (error) {
           extra.push(launchItem('launch-probe', error));
         } finally {
           try {
-            const line = (await run('teardown.mjs', ['--account', config.account])).split(/\r?\n/).find((l) => l.startsWith('{'));
-            const parsed = line ? (JSON.parse(line) as Partial<TeardownReport>) : null;
+            const ran = await run('teardown.mjs', ['--account', config.account]);
+            const line = ran.stdout.split(/\r?\n/).find((l) => l.startsWith('{'));
+            const parsed = parseTeardownLine(line);
             teardown = parsed && typeof parsed.remaining === 'number' ? (parsed as TeardownReport) : null;
+            if (!teardown) {
+              const why = typeof parsed?.unverified === 'string' ? `teardown could not verify leftovers: ${parsed.unverified}` : typeof parsed?.refused === 'string' ? `teardown refused (${parsed.refused})` : 'teardown printed no report';
+              extra.push(outputItem('teardown-report', why, ran.diagnostics));
+            }
           } catch (error) {
             extra.push(launchItem('launch-teardown', error));
             teardown = null;

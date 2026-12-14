@@ -125,13 +125,94 @@ export function identityProblems(identity: SandboxIdentity, config: SandboxConfi
   return problems;
 }
 
-/** A refused launch. `identity` is true when stage2 reported a wrong identity (a BLOCKER), false for a start failure or timeout. */
+/**
+ * A refused launch. `identity` is true when stage2 reported a wrong identity (a BLOCKER), false for a
+ * start failure or timeout. `diagnostics` holds the launcher's and the child's stderr (sanitized,
+ * bounded) so a report can say why.
+ */
 export class RestrictedLaunchError extends Error {
   readonly identity: boolean;
-  constructor(message: string, identity: boolean) {
+  readonly diagnostics: string[];
+  constructor(message: string, identity: boolean, diagnostics: string[] = []) {
     super(`Restricted launch refused: ${message}`);
     this.identity = identity;
+    this.diagnostics = diagnostics;
   }
+}
+
+/** Bounds of the stderr kept for a report: lines and characters per line. */
+export const DIAGNOSTIC_LIMITS = { lines: 40, lineLength: 300 } as const;
+
+/**
+ * One stderr line made safe for a report: control characters removed, anything that looks like a
+ * secret value redacted (key=value pairs named like passwords, tokens or keys, Anthropic keys,
+ * bearer tokens, long base64 or hex runs such as the stage2 header), and the length bounded. The
+ * launcher never writes the password; this is defense in depth for whatever a child prints.
+ */
+export function sanitizeDiagnostic(line: string): string {
+  let s = line.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').replace(/\t/g, ' ');
+  s = s.replace(/\b(password|passwd|pwd|secret|token|api[_-]?key|authorization|credential)(\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi, '$1$2[redacted]');
+  s = s.replace(/\bsk-ant-[A-Za-z0-9_-]+/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]');
+  s = s.replace(/[A-Za-z0-9+/=_-]{40,}/g, '[redacted]');
+  return s.length > DIAGNOSTIC_LIMITS.lineLength ? `${s.slice(0, DIAGNOSTIC_LIMITS.lineLength)}…` : s;
+}
+
+/** Collects sanitized stderr lines up to the limit and says how many were dropped. */
+function diagnosticBuffer() {
+  const lines: string[] = [];
+  let dropped = 0;
+  return {
+    add(line: string) {
+      if (line.trim() === '') return;
+      if (lines.length < DIAGNOSTIC_LIMITS.lines) lines.push(sanitizeDiagnostic(line));
+      else dropped++;
+    },
+    snapshot: () => (dropped > 0 ? [...lines, `(${dropped} more stderr lines not kept)`] : [...lines]),
+  };
+}
+
+/** launch-as.ps1's own exit codes (its stderr lines start with "launch-as:"). */
+const LAUNCHER_EXITS: Record<number, string> = {
+  90: 'the launch request was refused by launch-as.ps1',
+  91: 'the stored credential is missing, unreadable or for another account',
+  92: 'the evaluation process could not be started (Process.Start / CreateProcessWithLogonW)',
+  96: 'the evaluation process could not be contained in a job object and was killed',
+};
+/** stage2.mjs's own exit codes (its stderr lines start with "stage2:"). */
+const STAGE2_EXITS: Record<number, string> = {
+  90: 'stage2 refused the header, an environment variable or the target',
+  92: 'stage2 could not start its target',
+  95: 'stage2 got no job confirmation from the relay',
+  97: 'stage2 runs under an unexpected account',
+};
+/** Windows error codes launch-as.ps1 reports for a failed start, by what they point at. */
+const WIN32_CAUSES: [number[], string][] = [
+  [[1058, 1062, 1068, 1079, 1722, 1753], 'the Secondary Logon service is unavailable'],
+  [[1326, 1327, 1328, 1329, 1330, 1331, 1385, 1907, 1909], 'the account could not log on (credentials, restrictions or logon right)'],
+  [[500, 1500], 'the account profile could not be loaded'],
+  [[267], 'the working directory is not usable by the account'],
+  [[5], 'access denied while starting the process'],
+];
+
+/**
+ * What an exit before the handshake means, from the exit code and who said what on stderr: the
+ * launcher (launch-as.ps1, with the Windows error code when it has one), stage2, or the restricted
+ * process itself (for example Node failing to start, exit code 1, with its own error on stderr).
+ */
+export function explainLaunchExit(code: number | null, diagnostics: string[]): string {
+  const launcherLine = diagnostics.find((l) => l.startsWith('launch-as:') && !l.startsWith('launch-as: the evaluation process exited with code'));
+  const stage2Line = diagnostics.find((l) => l.startsWith('stage2:'));
+  const relayLine = diagnostics.find((l) => l.startsWith('relay:'));
+  const childExit = /^launch-as: the evaluation process exited with code (-?\d+)/.exec(diagnostics.find((l) => l.startsWith('launch-as: the evaluation process exited')) ?? '');
+  if (code === 96 && relayLine) return `relay: ${relayLine.slice('relay: '.length)}`;
+  if (code !== null && launcherLine && LAUNCHER_EXITS[code]) {
+    const win32 = /\(Win32 error (\d+)\)/.exec(launcherLine)?.[1];
+    const cause = win32 ? WIN32_CAUSES.find(([codes]) => codes.includes(Number(win32)))?.[1] : undefined;
+    return `launcher: ${LAUNCHER_EXITS[code]}${win32 ? `; Win32 error ${win32}${cause ? ` (${cause})` : ''}` : ''}`;
+  }
+  if (code !== null && stage2Line && STAGE2_EXITS[code]) return `stage2: ${STAGE2_EXITS[code]}`;
+  if (childExit || code !== null) return `the restricted process (stage2 under the evaluation account) exited with code ${childExit?.[1] ?? code} before announcing its identity${diagnostics.some((l) => !l.startsWith('launch-as:')) ? '; see its stderr' : '; it wrote nothing to stderr'}`;
+  return 'the launcher ended without an exit code';
 }
 
 export type SpawnFn =(command: string, args: string[], options: { env: Record<string, string>; stdio: ['pipe', 'pipe', 'pipe']; windowsHide: boolean }) => ChildProcessWithoutNullStreams;
@@ -140,45 +221,89 @@ export type RestrictedProcess = {
   child: ChildProcessWithoutNullStreams;
   /** Resolves with the verified identity; rejects (after killing the launcher) on a mismatch, a missing handshake or an early exit. */
   identity: Promise<SandboxIdentity>;
+  /** The sanitized, bounded stderr so far (launcher, relay and child), identity lines excluded. */
+  diagnostics: () => string[];
+  /** Identity problems seen after the handshake (a second, different identity line); empty when none. */
+  lateIdentityProblems: () => string[];
 };
+
+/** How long an exited launcher's stderr may still be read before the exit counts as "no handshake". */
+export const EXIT_DRAIN_MS = 2_000;
 
 /**
  * Starts the launcher. The caller must await `identity` before trusting anything the process sends;
  * on any problem the launcher is killed, which closes its job object and ends the whole tree.
- * Further stderr lines go to `onStderr` (diagnostics only).
+ * Every stderr line except the identity goes to `diagnostics()` (and to `onStderr`). An exit is
+ * judged only after stderr was drained (closed, or EXIT_DRAIN_MS passed), so an identity written just
+ * before the exit is still seen; a malformed identity line, a wrong identity or a second identity that
+ * differs fails closed.
  */
 export function launchRestricted(
   config: SandboxConfig,
   host: LaunchHost,
   header: Stage2Header,
   cwd: string,
-  options: { spawn?: SpawnFn; handshakeTimeoutMs?: number; onStderr?: (line: string) => void } = {},
+  options: { spawn?: SpawnFn; handshakeTimeoutMs?: number; exitDrainMs?: number; onStderr?: (line: string) => void } = {},
 ): RestrictedProcess {
   const launch = buildLaunch(config, host, header, cwd);
   const spawn = options.spawn ?? (nodeSpawn as unknown as SpawnFn);
   const child = spawn(launch.command, launch.args, { env: launch.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const diagnostics = diagnosticBuffer();
+  const late: string[] = [];
+  let accepted: SandboxIdentity | null = null;
   const identity = new Promise<SandboxIdentity>((resolve, reject) => {
     let settled = false;
+    let exitCode: number | null | undefined;
+    let stderrClosed = false;
+    let drainTimer: NodeJS.Timeout | undefined;
     const fail = (message: string, wrongIdentity = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(drainTimer);
       child.kill();
-      reject(new RestrictedLaunchError(message, wrongIdentity));
+      reject(new RestrictedLaunchError(message, wrongIdentity, diagnostics.snapshot()));
+    };
+    const judgeExit = () => {
+      if (settled || exitCode === undefined) return;
+      fail(`launcher exited (${exitCode}) before the handshake: ${explainLaunchExit(exitCode, diagnostics.snapshot())}`);
     };
     const timer = setTimeout(() => fail('no identity handshake in time'), options.handshakeTimeoutMs ?? 30_000);
     child.once('error', (error) => fail(`launcher could not start (${error.message})`));
-    child.once('exit', (code) => fail(`launcher exited (${code}) before the handshake`));
-    createInterface({ input: child.stderr }).on('line', (line) => {
-      if (settled) return options.onStderr?.(line);
-      const reported = parseIdentityLine(line);
-      if (!reported) return options.onStderr?.(line);
-      const problems = identityProblems(reported, config, host);
-      if (problems.length > 0) return fail(problems.join('; '), true);
-      settled = true;
-      clearTimeout(timer);
-      resolve(reported);
+    child.once('exit', (code) => {
+      exitCode = code;
+      if (stderrClosed) judgeExit();
+      else drainTimer = setTimeout(judgeExit, options.exitDrainMs ?? EXIT_DRAIN_MS);
+    });
+    const lines = createInterface({ input: child.stderr });
+    lines.on('close', () => {
+      stderrClosed = true;
+      if (exitCode !== undefined) judgeExit();
+    });
+    lines.on('line', (line) => {
+      if (line.startsWith(IDENTITY_PREFIX)) {
+        const reported = parseIdentityLine(line);
+        if (settled) {
+          // After the handshake: a second identity must say the same, or the process is not trusted.
+          if (!reported || !accepted || reported.username !== accepted.username || reported.sid !== accepted.sid || identityProblems(reported, config, host).length > 0) {
+            late.push(reported ? `a second, different identity was reported (${reported.username})` : 'a malformed second identity line was reported');
+            child.kill();
+          }
+          return;
+        }
+        if (!reported) return fail('malformed identity handshake');
+        const problems = identityProblems(reported, config, host);
+        if (problems.length > 0) return fail(problems.join('; '), true);
+        settled = true;
+        accepted = reported;
+        clearTimeout(timer);
+        clearTimeout(drainTimer);
+        resolve(reported);
+        return;
+      }
+      diagnostics.add(line);
+      options.onStderr?.(line);
     });
   });
-  return { child, identity };
+  return { child, identity, diagnostics: diagnostics.snapshot, lateIdentityProblems: () => [...late] };
 }

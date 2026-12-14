@@ -8,6 +8,7 @@ import { userInfo } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { credentialFile, DEFAULT_SANDBOX, LAUNCHER_SCRIPT, RUNTIME_SCRIPTS_DIR } from '../sandbox/config.ts';
 import { buildLaunch, encodeHeader, hostFromEnv, identityProblems, launchRestricted, parseIdentityLine, RestrictedLaunchError } from '../sandbox/launcher.ts';
@@ -155,6 +156,87 @@ describe('identity handshake', () => {
   });
 });
 
+describe('launchRestricted with real child processes that exit immediately (handshake race, diagnostics)', () => {
+  /** A disposable Node child running `code` in place of the launcher (no account, no logon). */
+  const nodeChild = (code: string): SpawnFn => (_command, _args, options) => spawn(process.execPath, ['-e', code], { stdio: options.stdio, windowsHide: true }) as ChildProcessWithoutNullStreams;
+  const launch = (code: string, extra: { handshakeTimeoutMs?: number } = {}) => launchRestricted(DEFAULT_SANDBOX, HOST, header(), CWD, { spawn: nodeChild(code), ...extra });
+  const identityLine = `TD-SANDBOX-IDENTITY ${JSON.stringify(GOOD)}`;
+
+  test('an identity written immediately before the process exits is still recognized (stderr is drained before the exit is judged)', async () => {
+    for (let i = 0; i < 5; i++) {
+      const launched = launch(`process.stderr.write(${JSON.stringify(`${identityLine}\n`)}); process.exit(0)`);
+      assert.deepEqual(await launched.identity, GOOD, `run ${i}`);
+    }
+  });
+
+  test('a recognized identity is only the handshake: the process output still has to be a valid report (the caller decides)', async () => {
+    const launched = launch(`process.stderr.write(${JSON.stringify(`${identityLine}\n`)}); process.stdout.write('not a report\\n'); process.exit(0)`);
+    await launched.identity;
+    let out = '';
+    launched.child.stdout.on('data', (d) => (out += d));
+    await new Promise((r) => launched.child.once('close', r));
+    assert.equal(out.trim(), 'not a report');
+    assert.equal(launched.lateIdentityProblems().length, 0);
+  });
+
+  test('a launcher start failure keeps its reason and Windows error code; the cause is named', async () => {
+    const launched = launch(`process.stderr.write('launch-as: Could not start the evaluation process as td-eval: The service cannot be started (Win32 error 1058)\\n'); process.exit(92)`);
+    await assert.rejects(launched.identity, (e: unknown) => {
+      assert.ok(e instanceof RestrictedLaunchError && !e.identity);
+      assert.match(e.message, /exited \(92\) before the handshake: launcher: the evaluation process could not be started \(Process\.Start \/ CreateProcessWithLogonW\); Win32 error 1058 \(the Secondary Logon service is unavailable\)/);
+      assert.deepEqual(e.diagnostics, ['launch-as: Could not start the evaluation process as td-eval: The service cannot be started (Win32 error 1058)']);
+      return true;
+    });
+    const auth = launch(`process.stderr.write('launch-as: Could not start the evaluation process as td-eval: The user name or password is incorrect (Win32 error 1326)\\n'); process.exit(92)`);
+    await assert.rejects(auth.identity, /Win32 error 1326 \(the account could not log on/);
+    const profile = launch(`process.stderr.write('launch-as: Could not start the evaluation process as td-eval: x (Win32 error 500)\\n'); process.exit(92)`);
+    await assert.rejects(profile.identity, /profile could not be loaded/);
+  });
+
+  test('a restricted Node process that crashes before its identity is told apart from a launcher refusal, with its own stderr', async () => {
+    const launched = launch(`process.stderr.write('node:internal/modules/run_main: Error [ERR_MODULE_NOT_FOUND]: Cannot find module x\\nlaunch-as: the evaluation process exited with code 1\\n'); process.exit(1)`);
+    await assert.rejects(launched.identity, (e: unknown) => {
+      assert.ok(e instanceof RestrictedLaunchError && !e.identity);
+      assert.match(e.message, /exited \(1\) before the handshake: the restricted process \(stage2 under the evaluation account\) exited with code 1 before announcing its identity; see its stderr/);
+      assert.match(e.diagnostics.join('\n'), /ERR_MODULE_NOT_FOUND/);
+      return true;
+    });
+    // A child exit code that equals a launcher code is not mistaken for the launcher's refusal.
+    const stage2 = launch(`process.stderr.write('stage2: the launcher did not confirm the job object; starting nothing\\nlaunch-as: the evaluation process exited with code 95\\n'); process.exit(95)`);
+    await assert.rejects(stage2.identity, /stage2: stage2 got no job confirmation from the relay/);
+    const relay = launch(`process.stderr.write('relay: could not put the child in the job object; it was killed (Win32 error 5)\\nlaunch-as: the evaluation process exited with code 96\\n'); process.exit(96)`);
+    await assert.rejects(relay.identity, /relay: could not put the child in the job object; it was killed \(Win32 error 5\)/);
+  });
+
+  test('malformed, contradictory or late-changing handshakes fail closed; the timeout still applies and kills the process', async () => {
+    await assert.rejects(launch(`process.stderr.write('TD-SANDBOX-IDENTITY {broken\\n'); setTimeout(() => {}, 5000)`).identity, /malformed identity handshake/);
+    const changing = launch(`process.stderr.write(${JSON.stringify(`${identityLine}\nTD-SANDBOX-IDENTITY ${JSON.stringify({ ...GOOD, username: 'someone' })}\n`)}); setTimeout(() => {}, 5000)`);
+    await changing.identity;
+    await new Promise((r) => changing.child.once('exit', r));
+    assert.match(changing.lateIdentityProblems().join(), /a second, different identity was reported \(someone\)/, 'and the process was killed');
+    const silent = launch('setTimeout(() => {}, 10000)', { handshakeTimeoutMs: 200 });
+    await assert.rejects(silent.identity, /no identity handshake in time/);
+    await new Promise((r) => (silent.child.exitCode !== null || silent.child.signalCode !== null ? r(null) : silent.child.once('exit', r)));
+  });
+
+  test('diagnostics are sanitized and bounded', async () => {
+    const lines = ['password=hunter2 token: abc123 api_key="k"', 'sk-ant-api03-secretvalue and Bearer eyJhbGciOi', `header ${'QUJD'.repeat(30)}`, 'word '.repeat(200), ...Array.from({ length: 60 }, (_, i) => `line ${i}`)];
+    const launched = launch(`process.stderr.write(${JSON.stringify(`${lines.join('\n')}\n`)}); process.exit(3)`);
+    await assert.rejects(launched.identity, (e: unknown) => {
+      assert.ok(e instanceof RestrictedLaunchError);
+      const d = e.diagnostics;
+      assert.equal(d[0], 'password=[redacted] token: [redacted] api_key=[redacted]');
+      assert.equal(d[1], '[redacted] and Bearer [redacted]');
+      assert.equal(d[2], 'header [redacted]');
+      assert.ok(d[3]!.length <= 301 && d[3]!.endsWith('…'));
+      assert.equal(d.length, 41, '40 lines kept and one note');
+      assert.match(d.at(-1)!, /^\(24 more stderr lines not kept\)$/);
+      assert.doesNotMatch(d.join('\n'), /hunter2|abc123|secretvalue|eyJhbGciOi/);
+      return true;
+    });
+  });
+});
+
 describe('runtime scripts run as the developer only where they must refuse or only plan', () => {
   const stage2 = path.join(RUNTIME_SCRIPTS_DIR, 'stage2.mjs');
   const teardown = path.join(RUNTIME_SCRIPTS_DIR, 'teardown.mjs');
@@ -208,26 +290,96 @@ describe('runtime scripts run as the developer only where they must refuse or on
   });
 
   const domain = process.env.USERDOMAIN ?? 'TESTPC';
-  const tasklist = [
-    'INFO: No tasks are running which match the specified criteria.',
-    `"node.exe","101","Console","1","10,000 K","Running","${domain}\\${me}","0:00:01","N/A"`,
-    `"claude.exe","102","Console","1","10,000 K","Running","${domain.toLowerCase()}\\${me.toUpperCase()}","0:00:01","N/A"`,
-    `"explorer.exe","103","Console","1","10,000 K","Running","${domain}\\someone-else","0:00:01","N/A"`,
-    '"svchost.exe","104","Services","0","1,000 K","Unknown","N/A","0:00:00","N/A"',
-    `"node.exe","105","Console","1","1,000 K","Running","OTHERPC\\${me}","0:00:00","N/A"`,
-    `"node.exe","106","Console","1","1,000 K","Running","${domain}\\${me}x","0:00:00","N/A"`,
-  ].join('\r\n');
+  // LIST_SCRIPT's shape: every process with parent, creation time (UTC), image and owner ("" when Windows doesn't say).
+  const row = (pid: number, ppid: number, name: string, owner: string, created = '2026-12-14T20:00:00.0000000Z') => ({ pid, ppid, created, name, owner });
+  const listing = JSON.stringify([
+    row(101, 7, 'node.exe', `${domain}\\${me}`),
+    row(102, 7, 'claude.exe', `${domain.toLowerCase()}\\${me.toUpperCase()}`),
+    row(103, 7, 'explorer.exe', `${domain}\\someone-else`),
+    row(104, 4, 'svchost.exe', ''),
+    row(105, 7, 'node.exe', `OTHERPC\\${me}`),
+    row(106, 7, 'node.exe', `${domain}\\${me}x`),
+  ]);
 
-  test('teardown selects exactly its own account’s processes (full user name), never another user, machine or a longer name', async () => {
-    const r = await runNode([teardown, '--account', me, '--plan', '--from-stdin'], tasklist);
+  test('teardown selects exactly its own account’s processes (full owner name), never another user, machine or a longer name', async () => {
+    const r = await runNode([teardown, '--account', me, '--plan', '--from-stdin'], listing);
     assert.equal(r.code, 0, r.stderr);
     const out = JSON.parse(r.stdout) as { user: string; plan: number[] };
     assert.equal(out.user.toLowerCase(), `${domain}\\${me}`.toLowerCase());
     assert.deepEqual(out.plan, [101, 102]);
   });
 
+  test('teardown fails closed on a malformed or empty listing: no plan, no count, exit 99', async () => {
+    for (const bad of ['', 'not json', '{}', '[]', JSON.stringify([{ pid: 1, ppid: 0, name: 'x' }]), JSON.stringify([row(101, 7, 'node.exe', `${domain}\\${me}`, 'yesterday')]), JSON.stringify([{ ...row(101, 7, 'node.exe', `${domain}\\${me}`), pid: -1 }]), '"INFO: No tasks"']) {
+      const r = await runNode([teardown, '--account', me, '--plan', '--from-stdin'], bad);
+      assert.equal(r.code, 99, bad);
+      const out = JSON.parse(r.stdout) as { unverified?: string; plan?: unknown; remaining?: unknown };
+      assert.match(out.unverified ?? '', /ownership cannot be established/, bad);
+      assert.equal(out.plan, undefined);
+      assert.equal(out.remaining, undefined);
+    }
+  });
+
+  test('teardown excludes only its demonstrably own helpers (by PID, parent and creation time), never an image name', async () => {
+    const t = (await import(pathToFileURL(teardown).href)) as {
+      parseListing: (text: string) => { pid: number; ppid: number; created: number | null; name: string; owner: string }[] | null;
+      selfOwned: (rows: unknown[], ids: { self: number; parent: number; helper: number | null }) => Set<number>;
+      selectTargets: (rows: unknown[], user: string, owned: Set<number>) => number[];
+    };
+    const user = 'PC\\td-eval';
+    const at = (s: number) => `2026-12-14T20:00:${String(s).padStart(2, '0')}.0000000Z`;
+    // stage2 (10) started teardown (20); teardown's listing helper (30) brought its conhost (31).
+    const rows = t.parseListing(JSON.stringify([
+      row(10, 5, 'node.exe', user, at(10)), // stage2: the parent
+      row(11, 10, 'conhost.exe', user, at(11)), // stage2's console host
+      row(20, 10, 'node.exe', user, at(20)), // teardown itself
+      row(21, 20, 'conhost.exe', user, at(21)), // teardown's console host
+      row(30, 20, 'powershell.exe', user, at(30)), // the listing helper
+      row(31, 30, 'conhost.exe', user, at(31)), // the helper's console host
+      row(40, 999, 'node.exe', user, at(2)), // a genuine leftover (its parent, an earlier probe, is gone)
+      row(41, 40, 'conhost.exe', user, at(3)), // the leftover's console host: same image, not ours
+      row(42, 999, 'tasklist.exe', user, at(4)), // a leftover tasklist.exe: same image as a helper, not ours
+      row(43, 20, 'node.exe', user, at(1)), // claims teardown as parent but is older: a reused PID, not ours
+      row(44, 10, 'conhost.exe', user, at(5)), // claims stage2 as parent but is older than stage2: not ours
+      row(45, 10, 'node.exe', user, at(12)), // another child of stage2 that is not a console host: not ours
+      row(50, 4, 'explorer.exe', 'PC\\someone-else', at(1)),
+    ]))!;
+    assert.ok(rows);
+    const owned = t.selfOwned(rows, { self: 20, parent: 10, helper: 30 });
+    assert.deepEqual([...owned].sort((a, b) => a - b), [10, 11, 20, 21, 30, 31]);
+    assert.deepEqual(t.selectTargets(rows, user, owned), [40, 41, 42, 43, 44, 45], 'every genuine or unprovable leftover is counted');
+    // A "helper" PID that teardown did not start (its parent is someone else) is not excluded, nor its console host.
+    assert.ok(!t.selfOwned(rows, { self: 20, parent: 10, helper: 40 }).has(40));
+    assert.ok(!t.selfOwned(rows, { self: 20, parent: 10, helper: 40 }).has(41));
+    // Without creation times nothing can be proven to be a child: only self and parent stay excluded.
+    const undated = rows.map((r) => ({ ...r, created: null }));
+    assert.deepEqual([...t.selfOwned(undated, { self: 20, parent: 10, helper: 30 })].sort((a, b) => a - b), [10, 20, 30]);
+  });
+
+  test('teardown on a real listing (as the developer, nothing ended): its own listing helper and that helper\'s console host are excluded, other processes of the account are not', { skip: process.platform !== 'win32' && 'Windows only', timeout: 120_000 }, async () => {
+    const t = (await import(pathToFileURL(teardown).href)) as {
+      listProcesses: () => { rows: { pid: number; ppid: number; created: number | null; name: string; owner: string }[] | null; helper: number | null };
+      selfOwned: (rows: unknown[], ids: { self: number; parent: number; helper: number | null }) => Set<number>;
+      selectTargets: (rows: unknown[], user: string, owned: Set<number>) => number[];
+    };
+    const { rows, helper } = t.listProcesses();
+    assert.ok(rows && helper, 'the real listing parsed');
+    const helperRow = rows.find((r) => r.pid === helper);
+    assert.equal(helperRow?.ppid, process.pid, 'the helper is this process\'s child');
+    const helperConsole = rows.find((r) => r.ppid === helper && r.name.toLowerCase() === 'conhost.exe');
+    const owned = t.selfOwned(rows, { self: process.pid, parent: process.ppid, helper });
+    assert.ok(owned.has(helper!));
+    if (helperConsole) assert.ok(owned.has(helperConsole.pid), 'the helper\'s own console host');
+    const user = `${process.env.USERDOMAIN}\\${me}`;
+    const targets = t.selectTargets(rows, user, owned);
+    assert.ok(!targets.includes(helper!) && !targets.includes(process.pid));
+    const others = rows.filter((r) => r.owner.toLowerCase() === user.toLowerCase() && !owned.has(r.pid));
+    assert.deepEqual(targets.sort(), others.map((r) => r.pid).sort(), 'every other process of the account is counted');
+    assert.ok(others.length > 0, 'the developer has other processes (this session), and they are all counted');
+  });
+
   test('teardown refuses to run for another account than its own (it can never end the developer’s processes for td-eval)', async () => {
-    const r = await runNode([teardown, '--account', 'td-eval', '--plan', '--from-stdin'], tasklist);
+    const r = await runNode([teardown, '--account', 'td-eval', '--plan', '--from-stdin'], listing);
     assert.equal(r.code, 97);
     assert.deepEqual(JSON.parse(r.stdout), { refused: 'identity' });
   });
@@ -332,7 +484,11 @@ describe('launch-as.ps1 refuses before any logon, under the minimal environment 
     assert.match(script, /Add-Type -Path \(Join-Path \$PSScriptRoot 'TdSandboxRelay\.cs'\)/);
     const relay = readFileSync(path.join(path.dirname(LAUNCHER_SCRIPT), 'TdSandboxRelay.cs'), 'utf8');
     assert.match(relay, /KillOnJobClose = 0x2000/);
-    assert.match(relay, /if \(!AssignProcessToJobObject\(job, child\.Handle\) \|\| !IsProcessInJob\(child\.Handle, job, out inJob\) \|\| !inJob\) \{\s*Kill\(child\);\s*return 96;/);
+    assert.match(relay, /if \(!AssignProcessToJobObject\(job, child\.Handle\) \|\| !IsProcessInJob\(child\.Handle, job, out inJob\) \|\| !inJob\) \{\s*int failure = JobFailure\([^)]*\);\s*Kill\(child\);\s*return failure;/, 'a child outside the job is killed before it is ever told to go on');
+    assert.match(relay, /static int JobFailure\(string why\) \{\s*Console\.Error\.WriteLine\("relay: " \+ why[^;]*;\s*return 96;/, 'the relay says why it returns 96');
+    // A start failure names the Windows error code; a non-zero code the script passes on is said to be the child's.
+    assert.match(script, /\$reason -is \[System\.ComponentModel\.Win32Exception\]\) \{ " \(Win32 error \$\(\$reason\.NativeErrorCode\)\)" \}/);
+    assert.match(script, /if \(\$code -ne 0\) \{ \[Console\]::Error\.WriteLine\("launch-as: the evaluation process exited with code \$code"\) \}/);
     assert.ok(relay.indexOf('childIn.Write(go') > relay.indexOf('AssignProcessToJobObject(job, child.Handle)'), 'the confirmation is written only after the job assignment');
     assert.ok(relay.indexOf('Pump(Console.OpenStandardInput()') > relay.indexOf('childIn.Write(go'), 'host stdin is relayed only after the confirmation');
   });
