@@ -5,9 +5,11 @@
 
 .DESCRIPTION
   Default (no switch): read-only. Collects an inventory of the evaluation account and group, the
-  ACLs of the deny root (default: the repo's top-level folder, e.g. C:\GIT) and of every item below
-  it, the developer's private folders, the sandbox folders and this script's own journal, and
-  prints every change -Apply would make, with the plan's SHA-256. The decisions are made by
+  ACLs of the deny root (always the repository this script lives in, e.g. C:\GIT\test-detective;
+  there is no parameter for it) and of every item below it, the folder next to the repository
+  (searched for copies of the answers and for sensitive-looking files, names and ACLs only), the
+  developer's private folders, the sandbox folders and this script's own journal, and prints every
+  change -Apply would make, with the plan's SHA-256. The decisions are made by
   src/eval/sandbox/setup-plan.ts (unit-tested), run through the minimal entry point setup-cli.ts;
   this script only collects facts and executes the planned actions through fixed functions.
 
@@ -41,8 +43,7 @@ param(
   [switch]$Json,
   [string]$Account = 'td-eval',
   [string]$Group = 'td-eval-sandbox',
-  [string]$SandboxRoot = 'C:\td-eval',
-  [string]$DenyRoot
+  [string]$SandboxRoot = 'C:\td-eval'
 )
 
 Set-StrictMode -Version 3.0
@@ -94,19 +95,18 @@ $Mode = if ($Apply) { 'apply' } elseif ($Remove) { 'remove' } elseif ($Verify) {
 if ($WhatIfPreference -and $Mode -notin 'apply', 'remove') { Stop-Setup '-WhatIf applies to -Apply and -Remove; the other modes never change anything.' }
 foreach ($n in $Account, $Group) { if ($n -notmatch $NamePattern) { Stop-Setup "Invalid account or group name: $n" } }
 if ($Account -eq $Group) { Stop-Setup 'The account and the group need different names.' }
-if (-not $DenyRoot) {
-  $RepoRoot = Get-CanonicalPath $RepoRoot
-  if ($RepoRoot -notmatch '^([A-Za-z]:)\\([^\\]+)') { Stop-Setup "Cannot derive the deny root from $RepoRoot" }
-  $DenyRoot = "$($Matches[1].ToUpper())\$($Matches[2])"
-}
+# The deny root is the repository itself (R4b Step 1D.2E), in its on-disk spelling, so plan, Apply,
+# Verify and Remove always name the same folder. The planner refuses a drive root or a path reached
+# through a link.
+$RepoRoot = Get-CanonicalPath $RepoRoot
+$DenyRoot = $RepoRoot
 if (-not $env:LOCALAPPDATA) { Stop-Setup 'LOCALAPPDATA is not set.' }
 # The application-private folder: fixed file names, never a parameter (no arbitrary destinations).
 $SecretDir = Join-Path $env:LOCALAPPDATA 'test-detective'
 $CredentialFile = Join-Path $SecretDir 'eval-account.xml'
 $StateFile = Join-Path $SecretDir 'eval-sandbox-state.json'
 $TokenFile = Join-Path $SecretDir 'eval-token.json'
-foreach ($p in $SandboxRoot, $DenyRoot, $SecretDir) { if ($p -notmatch $DrivePath) { Stop-Setup "Not an absolute drive path: $p" } }
-$DenyRoot = Get-CanonicalPath $DenyRoot
+foreach ($p in $SandboxRoot, $SecretDir) { if ($p -notmatch $DrivePath) { Stop-Setup "Not an absolute drive path: $p" } }
 $SandboxRoot = Get-CanonicalPath $SandboxRoot
 foreach ($p in $SecretDir, $CredentialFile, $StateFile, "$StateFile.tmp", $TokenFile) {
   $existing = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
@@ -272,6 +272,133 @@ function Get-ReparseCount([string]$Root) {
   $count
 }
 
+# The components of a drive path that are links (junctions, symlinks): the path is then an alias.
+function Get-LinkComponents([string]$Path) {
+  $links = New-Object System.Collections.Generic.List[string]
+  $parts = $Path.Split('\')
+  $current = $parts[0]
+  for ($i = 1; $i -lt $parts.Count; $i++) {
+    $current = "$current\$($parts[$i])"
+    $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $links.Add($current) }
+  }
+  $links.ToArray()
+}
+
+# The path a small pointer file names (a worktree's `gitdir`, or a `.git` file's "gitdir: <path>"),
+# resolved against the file's folder; $null when it can't be read or parsed.
+function Read-PointerFile([string]$File, [string]$Prefix) {
+  try {
+    if ((Get-Item -LiteralPath $File -Force).Length -gt 4096) { return $null }
+    $text = [System.IO.File]::ReadAllText($File).Trim()
+    if ($Prefix) {
+      if ($text -notmatch "^$Prefix\s*(.+)") { return $null }
+      $text = $Matches[1].Trim()
+    }
+    if (-not [System.IO.Path]::IsPathRooted($text)) { $text = Join-Path (Split-Path -Parent $File) $text }
+    [System.IO.Path]::GetFullPath($text)
+  } catch { $null }
+}
+
+# Remote URLs from a git config (url and pushurl lines, submodules included). Credentials (user
+# info) and queries are stripped here and never leave this function.
+function Get-RemoteUrls([string]$ConfigFile) {
+  $urls = New-Object System.Collections.Generic.List[string]
+  try { $lines = [System.IO.File]::ReadAllLines($ConfigFile) } catch { return [ordered]@{ read = $false; urls = @() } }
+  foreach ($line in $lines) {
+    if ($line -notmatch '^\s*(push)?url\s*=\s*(.+?)\s*$') { continue }
+    $url = $Matches[2].Trim('"') -replace '[?#].*$', ''
+    $url = if ($url -match '^[A-Za-z][A-Za-z0-9+.-]*://') { $url -replace '^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@', '$1' } else { $url -replace '^[^@/\\]*@', '' }
+    $urls.Add($url)
+  }
+  [ordered]@{ read = $true; urls = $urls.ToArray() }
+}
+
+# Git facts of the protected repository: what its .git is, its remotes, registered worktrees and alternates.
+function Get-ProtectedRepo([string]$Root) {
+  $git = Join-Path $Root '.git'
+  $item = Get-Item -LiteralPath $git -Force -ErrorAction SilentlyContinue
+  $kind = if (-not $item) { 'missing' } elseif ($item.PSIsContainer) { 'dir' } else { 'file' }
+  $remotes = @()
+  $worktrees = New-Object System.Collections.Generic.List[object]
+  $alternates = $false
+  if ($kind -eq 'dir') {
+    $remotes = @((Get-RemoteUrls (Join-Path $git 'config')).urls)
+    $wt = Join-Path $git 'worktrees'
+    if (Test-Path -LiteralPath $wt -PathType Container) {
+      foreach ($d in @(Get-ChildItem -LiteralPath $wt -Directory -Force)) {
+        $target = Read-PointerFile (Join-Path $d.FullName 'gitdir') ''
+        $worktrees.Add($(if ($target) { Split-Path -Parent $target } else { $null }))
+      }
+    }
+    $alternates = Test-Path -LiteralPath (Join-Path $git 'objects\info\alternates') -PathType Leaf
+  }
+  [ordered]@{ git = $kind; remotes = $remotes; worktrees = $worktrees.ToArray(); alternates = [bool]$alternates }
+}
+
+# File names that usually hold secrets. Templates (.env.example and the like) are not listed.
+function Test-SensitiveName([string]$Name) {
+  if ($Name -match '^\.env(\..+)?$') { return $Name -notmatch '\.(example|sample|template|dist)$' }
+  $Name -match '^(\.npmrc|\.pypirc|\.netrc|\.git-credentials|credentials(\.json)?|secrets?\.[^.]+|service[-_]?account.*\.json|google-services\.json|GoogleService-Info\.plist|id_(rsa|dsa|ecdsa|ed25519)|.+\.(pem|key|pfx|p12|keystore|jks))$'
+}
+
+# Searches the folder next to the protected repository (its parent) for copies of the answers:
+# truth.json files, evals\scenarios folders, git folders with their remotes, .git files and links
+# (never followed). Names only; the repository itself is skipped. Sensitive-looking files outside
+# node_modules are listed with their ACL, never opened. Every unlistable folder counts as an error,
+# and a list longer than $Cap is cut and marked truncated.
+function Get-SiblingScan([string]$Protected, [int]$Cap = 200) {
+  $result = [ordered]@{ root = $null; skipped = $null; scanned = 0; errors = 0; truncated = $false; truthFiles = @(); scenarioDirs = @(); gitDirs = @(); gitLinks = @(); reparsePoints = @(); sensitiveFiles = @() }
+  $parent = Split-Path -Parent $Protected
+  if (-not $parent -or $parent -match '^[A-Za-z]:\\?$') {
+    $result.skipped = "the repository sits directly under a drive root; searching a whole drive is not supported, so move the repository into a folder"
+    return $result
+  }
+  $result.root = $parent
+  $lists = @{}
+  foreach ($k in 'truthFiles', 'scenarioDirs', 'gitDirs', 'gitLinks', 'reparsePoints', 'sensitiveFiles') { $lists[$k] = New-Object System.Collections.Generic.List[object] }
+  $stack = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+  $stack.Push((New-Object System.IO.DirectoryInfo ("\\?\" + $parent)))
+  while ($stack.Count -gt 0) {
+    $dir = $stack.Pop()
+    try { $entries = $dir.GetFileSystemInfos() } catch { $result.errors++; continue }
+    $byName = @{}
+    foreach ($e in $entries) { $byName[$e.Name.ToLowerInvariant()] = $e }
+    # A git folder: a .git folder or a bare repository.
+    if ($byName['head'] -is [System.IO.FileInfo] -and $byName['objects'] -is [System.IO.DirectoryInfo] -and $byName['refs'] -is [System.IO.DirectoryInfo]) {
+      $config = Get-RemoteUrls (Join-Path $dir.FullName.Substring(4) 'config')
+      $lists.gitDirs.Add([ordered]@{ path = $dir.FullName.Substring(4); remotes = @($config.urls); configRead = [bool]$config.read })
+    }
+    foreach ($e in $entries) {
+      $display = $e.FullName.Substring(4)
+      if ($display -ieq $Protected) { continue }
+      $result.scanned++
+      if ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        $target = $null
+        try { $target = @((Get-Item -LiteralPath $display -Force).Target)[0] } catch { }
+        $lists.reparsePoints.Add([ordered]@{ path = $display; target = $target })
+        continue
+      }
+      if ($e -is [System.IO.DirectoryInfo]) {
+        if ($e.Name -ieq 'scenarios' -and $dir.Name -ieq 'evals') { $lists.scenarioDirs.Add($display) }
+        $stack.Push($e)
+      } elseif ($e.Name -ieq 'truth.json') {
+        $lists.truthFiles.Add($display)
+      } elseif ($e.Name -ieq '.git') {
+        $lists.gitLinks.Add([ordered]@{ path = $display; target = (Read-PointerFile $display 'gitdir:') })
+      } elseif ((Test-SensitiveName $e.Name) -and $display -notmatch '\\node_modules\\') {
+        try { $lists.sensitiveFiles.Add((Get-PathInventory $display)) }
+        catch { $lists.sensitiveFiles.Add([ordered]@{ path = $display; exists = $true; owner = $null; ownerSid = $null; protected = $null; aces = @() }) }
+      }
+    }
+  }
+  foreach ($k in @($lists.Keys)) {
+    if ($lists[$k].Count -gt $Cap) { $result.truncated = $true }
+    $result[$k] = @($lists[$k] | Select-Object -First $Cap)
+  }
+  $result
+}
+
 function Get-Inventory {
   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
   $elevated = (New-Object System.Security.Principal.WindowsPrincipal $me).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -297,16 +424,19 @@ function Get-Inventory {
   foreach ($p in @($env:USERPROFILE, (Join-Path $env:USERPROFILE '.claude'), $env:LOCALAPPDATA, $temp) | Select-Object -Unique) { $private.Add((Get-PathInventory $p)) }
   $runtime = Join-Path $SandboxRoot 'runtime'
   [ordered]@{
-    schema               = 2
+    schema               = 3
     computer             = $Computer
     developer            = [ordered]@{ name = $me.Name; sid = $me.User.Value; profile = $env:USERPROFILE }
     elevated             = $elevated
-    config               = [ordered]@{ account = $Account; group = $Group; root = $SandboxRoot; denyRoot = $DenyRoot; credentialFile = $CredentialFile; stateFile = $StateFile; tokenFile = $TokenFile }
+    config               = [ordered]@{ account = $Account; group = $Group; root = $SandboxRoot; repoRoot = $RepoRoot; denyRoot = $DenyRoot; credentialFile = $CredentialFile; stateFile = $StateFile; tokenFile = $TokenFile }
     account              = $accountInfo
     group                = $groupInfo
     nameCollisions       = [ordered]@{ accountIsGroup = [bool](Get-LocalGroup -Name $Account -ErrorAction SilentlyContinue); groupIsUser = [bool](Get-LocalUser -Name $Group -ErrorAction SilentlyContinue) }
     denyRoot             = Get-PathInventory $DenyRoot
+    denyRootLinks        = @(Get-LinkComponents $DenyRoot)
     childScan            = Get-AclShapes $DenyRoot $trusted
+    protectedRepo        = Get-ProtectedRepo $DenyRoot
+    siblingScan          = Get-SiblingScan $DenyRoot
     privateRoots         = $private.ToArray()
     sandbox              = [ordered]@{
       root          = Get-PathInventory $SandboxRoot

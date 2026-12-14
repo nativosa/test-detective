@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { promisify } from 'node:util';
-import { REPO_ROOT, SANDBOX_MARKER, SETUP_SCRIPT } from '../sandbox/config.ts';
-import { ADMINISTRATORS_SID, evalIdentity, evalPrincipals, evalReadAccess, INHERIT, Inventory, markerFor, planHash, planRemoval, planSetup, PROPAGATE, RIGHTS, USERS_SID, verifySetup } from '../sandbox/setup-plan.ts';
-import type { AclShape, Ace, ActionKind, ChildScan, PathInventory, Plan, Principal, SetupState } from '../sandbox/setup-plan.ts';
+import { denyRootFor, REPO_ROOT, SANDBOX_MARKER, SETUP_SCRIPT } from '../sandbox/config.ts';
+import { ADMINISTRATORS_SID, evalIdentity, evalPrincipals, evalReadAccess, INHERIT, Inventory, isWithin, markerFor, normalizeRemote, planHash, planRemoval, planSetup, PROPAGATE, RIGHTS, USERS_SID, verifySetup } from '../sandbox/setup-plan.ts';
+import type { AclShape, Ace, ActionKind, ChildScan, PathInventory, Plan, Principal, SetupState, SiblingScan } from '../sandbox/setup-plan.ts';
 
 // R4b Step 1D: the setup planner (pure, synthetic inventories, ACLs and tokens) and setup.ps1's
 // no-mutation modes. No account, group or ACL is ever created or changed here; the PowerShell runs
@@ -33,8 +33,26 @@ const groupAce = (type: 'Allow' | 'Deny', rights: number, inherited: boolean, in
 const pathInv = (p: string, aces: Ace[], exists = true, isProtected: boolean | null = false, ownerSid: string | null = DEV_SID): PathInventory => ({ path: p, exists, owner: exists ? `${PC}\\dev` : null, ownerSid: exists ? ownerSid : null, protected: exists ? isProtected : null, aces: exists ? [...aces] : [] });
 const missing = (name: string): Principal => ({ name, exists: false, sid: null, description: null, memberships: [], enabled: null, profilePath: null });
 const shape = (container: boolean, aces: Ace[], count: number, edit: Partial<AclShape> = {}): AclShape => ({ container, protected: false, owner: null, aces, count, samples: [`C:\\GIT\\x\\${container ? 'dir' : 'file'}${count}`], ...edit });
-const scan = (root: string, shapes: AclShape[], edit: Partial<ChildScan> = {}): ChildScan => ({ root, scanned: shapes.reduce((n, s) => n + s.count, 0), topLevel: root === 'C:\\GIT' ? ['other-repo', 'test-detective'] : [], topLevelTruncated: false, shapes, truncated: false, reparsePoints: [], errors: 0, ...edit });
-// Children of C:\GIT today: Users and Authenticated Users inherited from C:\ (files carry the copies without inheritance flags).
+/** The protected repository, the deny root since R4b Step 1D.2E (Strategy B). */
+const REPO = 'C:\\GIT\\test-detective';
+const REMOTE = 'https://github.com/nativosa/test-detective.git';
+const scan = (root: string, shapes: AclShape[], edit: Partial<ChildScan> = {}): ChildScan => ({ root, scanned: shapes.reduce((n, s) => n + s.count, 0), topLevel: root === REPO ? ['evals', 'src'] : [], topLevelTruncated: false, shapes, truncated: false, reparsePoints: [], errors: 0, ...edit });
+/** C:\GIT next to the repository: another repo, nothing of the protected one. */
+const cleanSiblings = (edit: Partial<SiblingScan> = {}): SiblingScan => ({
+  root: 'C:\\GIT',
+  skipped: null,
+  scanned: 5000,
+  errors: 0,
+  truncated: false,
+  truthFiles: [],
+  scenarioDirs: [],
+  gitDirs: [{ path: 'C:\\GIT\\other-repo\\.git', remotes: ['https://github.com/someone/other-repo.git'], configRead: true }],
+  gitLinks: [],
+  reparsePoints: [],
+  sensitiveFiles: [],
+  ...edit,
+});
+// Children of the repository today: Users and Authenticated Users inherited from C:\ (files carry the copies without inheritance flags).
 const openChildren = () => [shape(true, [users(), authUsers()], 400), shape(false, [users(true, 0), authUsers(0)], 600)];
 // After the deny: the inherited copy of the group's deny comes first (nearer parent).
 const deniedChildren = () => [shape(true, [groupAce('Deny', RIGHTS.FULL_CONTROL, true), users(), authUsers()], 400), shape(false, [groupAce('Deny', RIGHTS.FULL_CONTROL, true, 0), users(true, 0), authUsers(0)], 600)];
@@ -42,7 +60,7 @@ const TOKEN = { schema: 1, account: 'td-eval', userSid: ACCOUNT_SID, groups: [['
 
 function inventory(edit: (inv: Inventory) => void = () => {}): Inventory {
   const inv: Inventory = {
-    schema: 2,
+    schema: 3,
     computer: PC,
     developer: { name: `${PC}\\dev`, sid: DEV_SID, profile: 'C:\\Users\\dev' },
     elevated: false,
@@ -50,7 +68,8 @@ function inventory(edit: (inv: Inventory) => void = () => {}): Inventory {
       account: 'td-eval',
       group: 'td-eval-sandbox',
       root: 'C:\\td-eval',
-      denyRoot: 'C:\\GIT',
+      repoRoot: REPO,
+      denyRoot: REPO,
       credentialFile: 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-account.xml',
       stateFile: 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-sandbox-state.json',
       tokenFile: 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-token.json',
@@ -59,8 +78,11 @@ function inventory(edit: (inv: Inventory) => void = () => {}): Inventory {
     group: missing('td-eval-sandbox'),
     nameCollisions: { accountIsGroup: false, groupIsUser: false },
     // As on the development machine: inherited from C:\ (Users ReadAndExecute, Authenticated Users Modify).
-    denyRoot: pathInv('C:\\GIT', [admins, system, users(), authUsers()]),
-    childScan: scan('C:\\GIT', openChildren()),
+    denyRoot: pathInv(REPO, [admins, system, users(), authUsers()]),
+    denyRootLinks: [],
+    childScan: scan(REPO, openChildren()),
+    protectedRepo: { git: 'dir', remotes: [REMOTE], worktrees: [], alternates: false },
+    siblingScan: cleanSiblings(),
     privateRoots: ['C:\\Users\\dev', 'C:\\Users\\dev\\.claude', 'C:\\Users\\dev\\AppData\\Local\\Temp'].map((p) => pathInv(p, [system, dev])),
     sandbox: { root: pathInv('C:\\td-eval', [], false), runtime: pathInv('C:\\td-eval\\runtime', [], false), work: pathInv('C:\\td-eval\\work', [], false), reparsePoints: 0, runtimeScan: scan('C:\\td-eval\\runtime', []) },
     credentialFileExists: false,
@@ -86,7 +108,7 @@ function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
     inv.tokenFileExists = true;
     inv.observedTokenJson = JSON.stringify(TOKEN);
     inv.denyRoot.aces = [groupAce('Deny', RIGHTS.FULL_CONTROL, false), ...inv.denyRoot.aces];
-    inv.childScan = scan('C:\\GIT', deniedChildren());
+    inv.childScan = scan(REPO, deniedChildren());
     inv.sandbox = {
       root: pathInv('C:\\td-eval', fullAces(), true, true),
       runtime: pathInv('C:\\td-eval\\runtime', [...fullAces(), groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false)], true, true),
@@ -98,7 +120,7 @@ function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
       ...emptyState(),
       account: { name: 'td-eval', sid: ACCOUNT_SID, nonce: U_NONCE },
       group: { name: 'td-eval-sandbox', sid: GROUP_SID, nonce: G_NONCE },
-      denyAces: [{ path: 'C:\\GIT', sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }],
+      denyAces: [{ path: REPO, sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }],
       folders: ['C:\\td-eval', 'C:\\td-eval\\runtime', 'C:\\td-eval\\work'],
       credentialFile: inv.config.credentialFile,
     };
@@ -114,7 +136,7 @@ const pending = (kind: ActionKind, target: string, nonce: string | null = null) 
 describe('ACL access analysis', () => {
   const isEval = evalPrincipals(inventory());
 
-  test('the development machine case: C:\\GIT is readable through inherited Users and Authenticated Users rules', () => {
+  test('the development machine case: the repository is readable through inherited Users and Authenticated Users rules', () => {
     const verdict = evalReadAccess(inventory().denyRoot.aces, isEval, 'self');
     assert.equal(verdict.read, 'allowed');
     assert.match(verdict.because.join(';'), /BUILTIN\\Users: Allow ReadAndExecute \(inherited\)/);
@@ -152,13 +174,13 @@ describe('ACL access analysis', () => {
 });
 
 describe('setup plan (dry-run planning)', () => {
-  test('a fresh machine: group, standard user, memberships, one deny ACE on C:\\GIT, three protected folders', () => {
+  test('a fresh machine: group, standard user, memberships, one deny ACE on the repository, three protected folders', () => {
     const plan = planSetup(inventory());
     assert.equal(plan.blocked, false);
     assert.deepEqual(kinds(plan), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder']);
     assert.deepEqual(plan.actions.filter((a) => a.requiresElevation).map((a) => a.kind), ['create-group', 'create-user', 'add-member', 'add-member']);
     assert.equal(plan.actions[2]!.group, USERS_SID);
-    assert.match(plan.findings.find((f) => f.topic === 'deny-root')!.message, /C:\\GIT is NOT blocked: the evaluation account could read it today \(BUILTIN\\Users: Allow ReadAndExecute \(inherited\)/);
+    assert.match(plan.findings.find((f) => f.topic === 'deny-root')!.message, /C:\\GIT\\test-detective is NOT blocked: the evaluation account could read it today \(BUILTIN\\Users: Allow ReadAndExecute \(inherited\)/);
     const deny = plan.actions.find((a) => a.kind === 'add-deny-ace')!;
     assert.match(deny.description, /Every existing ACE stays as it is/);
     assert.match(deny.description, /Afterwards: TESTPC\\td-eval-sandbox: Deny FullControl \(explicit\)/);
@@ -172,14 +194,15 @@ describe('setup plan (dry-run planning)', () => {
     const a = planSetup(inventory());
     assert.equal(planSetup(inventory()).sha256, a.sha256);
     assert.equal(a.sha256, planHash('apply', a.actions));
-    assert.notEqual(planSetup(inventory((inv) => (inv.config.denyRoot = inv.denyRoot.path = 'C:\\Work'))).sha256, a.sha256);
+    assert.notEqual(planSetup(inventory((inv) => inv.childScan.topLevel.push('tests'))).sha256, a.sha256);
     assert.equal(planSetup(inventory((inv) => (inv.elevated = true))).sha256, a.sha256, 'the elevated run reproduces the reviewed hash');
   });
 
-  test('I9: the deny scope (every top-level entry and the item count under C:\\GIT) is in the plan and its hash; a changed scope is refused', () => {
+  test('I9: the deny scope (every top-level entry and the item count of the repository) is in the plan and its hash; a changed scope is refused', () => {
     const plan = planSetup(inventory());
-    assert.match(plan.actions.find((a) => a.kind === 'add-deny-ace')!.description, /Scope: everything under C:\\GIT, not only this repo: 1000 items in 2 top-level entries \(other-repo, test-detective\)\./);
-    assert.notEqual(planSetup(inventory((inv) => inv.childScan.topLevel.push('new-repo'))).sha256, plan.sha256, 'a new repo next to this one changes the hash');
+    assert.match(plan.actions.find((a) => a.kind === 'add-deny-ace')!.description, /Scope: the protected repository C:\\GIT\\test-detective only: 1000 items in 2 top-level entries \(evals, src\)\. Folders next to it under C:\\GIT are not denied\./);
+    assert.notEqual(planSetup(inventory((inv) => inv.childScan.topLevel.push('new-folder'))).sha256, plan.sha256, 'a new top-level entry in the repository changes the hash');
+    assert.equal(planSetup(inventory((inv) => (inv.siblingScan.scanned += 100))).sha256, plan.sha256, 'work in sibling repositories does not change the reviewed hash');
     assert.notEqual(planSetup(inventory((inv) => (inv.childScan.scanned += 1))).sha256, plan.sha256, 'one more item changes the hash');
     assert.match(blockers(planSetup(inventory((inv) => (inv.childScan.topLevelTruncated = true)))).join(), /scope can't be stated in full/);
   });
@@ -205,7 +228,7 @@ describe('setup plan (dry-run planning)', () => {
     assert.equal(planSetup(applied()).blocked, false);
     const partial = planSetup(applied((inv) => {
       inv.denyRoot.aces = inv.denyRoot.aces.slice(1);
-      inv.childScan = scan('C:\\GIT', openChildren());
+      inv.childScan = scan(REPO, openChildren());
       inv.state!.denyAces = [];
       inv.account.memberships = [USERS_SID];
     }));
@@ -221,9 +244,9 @@ describe('setup plan (dry-run planning)', () => {
     assert.match(blockers(planSetup(inventory((inv) => (inv.config.account = 'dev')))).join(), /cannot be the developer account/);
   });
 
-  test('explicit allows under C:\\GIT for any identity of the evaluation account (also Local account) stop the plan instead of being rewritten', () => {
+  test('explicit allows under the repository for any identity of the evaluation account (also Local account) stop the plan instead of being rewritten', () => {
     const plan = planSetup(inventory((inv) => {
-      inv.childScan = scan('C:\\GIT', [...openChildren(), shape(false, [users(false, 0), users(true, 0)], 2), shape(false, [ace('NT AUTHORITY\\Local account', 'S-1-5-113', 'Allow', RIGHTS.READ_AND_EXECUTE, false, 0)], 1), shape(false, [{ ...dev, inherited: false, inheritance: 0 }], 5)]);
+      inv.childScan = scan(REPO, [...openChildren(), shape(false, [users(false, 0), users(true, 0)], 2), shape(false, [ace('NT AUTHORITY\\Local account', 'S-1-5-113', 'Allow', RIGHTS.READ_AND_EXECUTE, false, 0)], 1), shape(false, [{ ...dev, inherited: false, inheritance: 0 }], 5)]);
     }));
     assert.equal(plan.blocked, true);
     assert.equal(blockers(plan).length, 2, 'the Users and Local account grants block; a developer-only grant is never in a shape');
@@ -233,9 +256,9 @@ describe('setup plan (dry-run planning)', () => {
 
   test('an incomplete scan stops the plan; protected items, items owned by the account and links are reported', () => {
     assert.match(blockers(planSetup(inventory((inv) => (inv.childScan.truncated = true)))).join(), /Too many distinct ACLs/);
-    assert.match(blockers(planSetup(inventory((inv) => (inv.childScan.errors = 3)))).join(), /3 items under C:\\GIT could not be inspected/);
+    assert.match(blockers(planSetup(inventory((inv) => (inv.childScan.errors = 3)))).join(), /3 items under C:\\GIT\\test-detective could not be inspected/);
     const plan = planSetup(inventory((inv) => {
-      inv.childScan = scan('C:\\GIT', [...openChildren(), shape(true, [], 1, { protected: true })], { reparsePoints: [{ path: 'C:\\GIT\\link', target: 'D:\\elsewhere' }] });
+      inv.childScan = scan(REPO, [...openChildren(), shape(true, [], 1, { protected: true })], { reparsePoints: [{ path: 'C:\\GIT\\link', target: 'D:\\elsewhere' }] });
     }));
     assert.equal(plan.blocked, false);
     assert.ok(plan.findings.some((f) => f.level === 'warning' && /don't inherit/.test(f.message)));
@@ -356,21 +379,21 @@ describe('I1: interrupted runs are reconciled from the journal (before and after
       inv.credentialFileExists = true;
       inv.credentialUserName = `${PC}\\td-eval`;
     };
-    const before = planSetup(at('add-deny-ace', 'C:\\GIT', null, base));
+    const before = planSetup(at('add-deny-ace', REPO, null, base));
     assert.equal(resolution(before), 'discard');
     assert.ok(kinds(before).includes('add-deny-ace'));
-    const after = planSetup(at('add-deny-ace', 'C:\\GIT', null, (inv) => {
+    const after = planSetup(at('add-deny-ace', REPO, null, (inv) => {
       base(inv);
       inv.denyRoot.aces = [groupAce('Deny', RIGHTS.FULL_CONTROL, false), ...inv.denyRoot.aces];
-      inv.childScan = scan('C:\\GIT', deniedChildren());
+      inv.childScan = scan(REPO, deniedChildren());
     }));
     assert.equal(resolution(after), 'adopt');
-    assert.deepEqual(after.actions[0]!.ace, { path: 'C:\\GIT', sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 });
+    assert.deepEqual(after.actions[0]!.ace, { path: REPO, sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 });
     assert.ok(!kinds(after).includes('add-deny-ace'));
-    const partial = planSetup(at('add-deny-ace', 'C:\\GIT', null, (inv) => {
+    const partial = planSetup(at('add-deny-ace', REPO, null, (inv) => {
       base(inv);
       inv.denyRoot.aces = [groupAce('Deny', RIGHTS.FULL_CONTROL, false), ...inv.denyRoot.aces];
-      inv.childScan = scan('C:\\GIT', [...deniedChildren(), ...openChildren()]);
+      inv.childScan = scan(REPO, [...deniedChildren(), ...openChildren()]);
     }));
     assert.match(blockers(partial).join(), /The deny is not effective on 400 folders/);
   });
@@ -427,7 +450,7 @@ describe('rollback plan', () => {
   test('removes exactly the recorded objects, deny ACE first and the account before the group, and the observed token', () => {
     const plan = planRemoval(applied());
     assert.deepEqual(plan.actions.map((a) => [a.kind, a.target]), [
-      ['remove-deny-ace', 'C:\\GIT'],
+      ['remove-deny-ace', REPO],
       ['remove-folder', 'C:\\td-eval\\runtime'],
       ['remove-folder', 'C:\\td-eval\\work'],
       ['remove-folder', 'C:\\td-eval'],
@@ -437,7 +460,7 @@ describe('rollback plan', () => {
       ['remove-file', 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-account.xml'],
       ['remove-file', 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-token.json'],
     ]);
-    assert.deepEqual(plan.actions[0]!.ace, { path: 'C:\\GIT', sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 });
+    assert.deepEqual(plan.actions[0]!.ace, { path: REPO, sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 });
   });
 
   test('restartable: records of objects that are already gone are cleared, so a resumed rollback empties the journal', () => {
@@ -450,7 +473,7 @@ describe('rollback plan', () => {
       inv.tokenFileExists = false;
     }));
     assert.deepEqual(resumed.actions.map((a) => [a.kind, a.record ?? null, a.target]), [
-      ['forget-record', 'deny-ace', 'C:\\GIT'],
+      ['forget-record', 'deny-ace', REPO],
       ['forget-record', 'folder', 'C:\\td-eval\\runtime'],
       ['forget-record', 'folder', 'C:\\td-eval\\work'],
       ['remove-folder', null, 'C:\\td-eval'],
@@ -526,6 +549,133 @@ describe('verification after Apply', () => {
     assert.deepEqual(failed(runtimeFiles([])), ['runtime-acl'], 'not readable by the account');
     assert.deepEqual(failed(applied((inv) => (inv.sandbox.runtimeScan.reparsePoints = [{ path: 'C:\\td-eval\\runtime\\l', target: 'C:\\GIT' }]))), ['runtime-acl']);
     assert.deepEqual(failed(applied((inv) => (inv.sandbox.runtimeScan = scan('C:\\td-eval\\runtime', [])))), [], 'an empty runtime (nothing staged yet) is consistent');
+  });
+});
+
+describe('R4b Step 1D.2E: the repository is the deny root, the same one in every mode', () => {
+  test('denyRootFor gives the repository itself (drive letter upper-case); a drive root or a relative-to-nothing path is refused', () => {
+    assert.equal(denyRootFor('C:\\GIT\\test-detective'), 'C:\\GIT\\test-detective');
+    assert.equal(denyRootFor('c:\\GIT\\test-detective\\'), 'C:\\GIT\\test-detective');
+    assert.equal(denyRootFor('C:\\test-detective'), 'C:\\test-detective');
+    for (const bad of ['C:\\', 'D:\\\\', '\\\\server\\share\\repo', '\\\\?\\C:\\GIT\\test-detective']) assert.throws(() => denyRootFor(bad), /folder on a drive path/, bad);
+  });
+
+  test('another deny root, another spelling, a drive root, a link on the path or an inventory of another folder blocks Plan and Remove and fails Verify', () => {
+    const cases: [string, (inv: Inventory) => void, RegExp][] = [
+      ['the old C:\\GIT scope', (inv) => (inv.config.denyRoot = inv.denyRoot.path = inv.childScan.root = 'C:\\GIT'), /not the protected repository C:\\GIT\\test-detective/],
+      ['another spelling', (inv) => (inv.config.denyRoot = inv.denyRoot.path = inv.childScan.root = 'C:\\git\\test-detective'), /not the protected repository/],
+      ['a drive root', (inv) => (inv.config.repoRoot = inv.config.denyRoot = inv.denyRoot.path = inv.childScan.root = 'C:\\'), /never a deny root/],
+      ['a junction on the path', (inv) => (inv.denyRootLinks = ['C:\\GIT']), /reached through a link \(C:\\GIT\)/],
+      ['an inventory of another folder', (inv) => (inv.childScan.root = 'C:\\GIT'), /The inventory describes/],
+    ];
+    for (const [name, edit, message] of cases) {
+      assert.match(blockers(planSetup(inventory(edit))).join(), message, `plan: ${name}`);
+      assert.match(blockers(planRemoval(applied(edit))).join(), message, `remove: ${name}`);
+      assert.ok(failed(applied(edit)).includes('deny-root-identity'), `verify: ${name}`);
+    }
+    assert.deepEqual(blockers(planSetup(inventory())), [], 'the repository itself in its on-disk spelling plans cleanly');
+  });
+
+  test('the runtime, the workspaces and the private state keep their own boundaries under the narrower deny', () => {
+    const plan = planSetup(inventory());
+    const folders = plan.actions.filter((a) => a.kind === 'create-folder');
+    assert.deepEqual(folders.map((a) => [a.target, a.grantGroupRead]), [['C:\\td-eval', false], ['C:\\td-eval\\runtime', true], ['C:\\td-eval\\work', false]]);
+    for (const p of [...folders.map((a) => a.target), inventory().config.credentialFile, inventory().config.stateFile, inventory().config.tokenFile]) assert.ok(!isWithin(p, REPO) && !isWithin(p, 'C:\\GIT'), `${p} is outside the repository and the folder next to it`);
+    assert.match(blockers(planSetup(inventory((inv) => inv.privateRoots[1]!.aces.push(users())))).join(), /\.claude is readable by the evaluation account/, '~/.claude (transcripts with answers) must still be private');
+    assert.deepEqual(failed(applied((inv) => inv.sandbox.runtimeScan.shapes.push(shape(false, [groupAce('Allow', 0x1301bf, true, 0)], 1)))), ['runtime-acl'], 'the runtime ACL is still verified');
+  });
+
+  test('Remove only touches an ACE recorded on the repository; one recorded elsewhere (the old C:\\GIT design) is left for a person', () => {
+    const plan = planRemoval(applied((inv) => (inv.state!.denyAces = [{ path: 'C:\\GIT', sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }])));
+    assert.match(blockers(plan).join(), /The recorded ACE is on C:\\GIT, not on the protected repository C:\\GIT\\test-detective/);
+    assert.deepEqual(plan.actions, []);
+    const interrupted = planSetup(inventory((inv) => (inv.state = { ...emptyState(), group: { name: 'td-eval-sandbox', sid: GROUP_SID, nonce: G_NONCE }, pending: pending('add-deny-ace', 'C:\\GIT') })));
+    assert.match(blockers(interrupted).join(), /interrupted deny ACE was for C:\\GIT, not the protected repository/);
+  });
+});
+
+describe('R4b Step 1D.2E: copies of the answers next to the repository block installation', () => {
+  const sibling = (edit: Partial<SiblingScan>) => inventory((inv) => (inv.siblingScan = cleanSiblings(edit)));
+  const siblingBlockers = (inv: Inventory) => blockers(planSetup(inv)).filter((b) => !/already exists/.test(b));
+
+  test('a clean folder next to the repository plans cleanly and says it is local discovery only', () => {
+    const plan = planSetup(inventory());
+    assert.equal(plan.blocked, false);
+    assert.match(plan.findings.find((f) => f.topic === 'sibling-copies')!.message, /Searched 5000 items under C:\\GIT .*local discovery safeguard only, not proof that no copy exists elsewhere/);
+    assert.deepEqual(failed(applied()), []);
+  });
+
+  test('a truth.json or an evals\\scenarios folder outside the repository blocks; Verify fails; a rollback is never blocked by it', () => {
+    const truth = sibling({ truthFiles: ['C:\\GIT\\backup\\evals\\scenarios\\S13\\truth.json'] });
+    assert.match(siblingBlockers(truth).join(), /truth\.json outside the protected repository: C:\\GIT\\backup\\evals\\scenarios\\S13\\truth\.json/);
+    assert.deepEqual(planSetup(truth).actions, [], 'nothing is planned while blocked');
+    assert.match(siblingBlockers(sibling({ truthFiles: ['C:\\GIT\\notes\\truth.json'] })).join(), /truth\.json outside/, 'any truth.json counts: its contents are never read to decide');
+    assert.match(siblingBlockers(sibling({ scenarioDirs: ['C:\\GIT\\old-copy\\evals\\scenarios'] })).join(), /evals\\scenarios folders outside the protected repository/);
+    assert.ok(failed(applied((inv) => (inv.siblingScan = cleanSiblings({ truthFiles: ['C:\\GIT\\x\\truth.json'] })))).includes('sibling-copies'));
+    assert.deepEqual(blockers(planRemoval(applied((inv) => (inv.siblingScan = cleanSiblings({ truthFiles: ['C:\\GIT\\x\\truth.json'] }))))), [], 'the rollback stays possible');
+  });
+
+  test('a clone is recognized by any spelling of a remote of the repository, or by the repository path itself; other repositories are not', () => {
+    const clone = (remote: string) => siblingBlockers(sibling({ gitDirs: [{ path: 'C:\\GIT\\copy\\.git', remotes: [remote], configRead: true }] }));
+    for (const remote of [REMOTE, 'git@github.com:nativosa/test-detective.git', 'https://github.com/NativOsa/test-detective/', 'ssh://git@github.com/nativosa/test-detective', 'https://github.com/nativosa/test-detective.git?x=1', 'C:/GIT/test-detective', 'C:\\GIT\\test-detective\\.git', '/c/GIT/test-detective', 'file:///C:/GIT/test-detective']) {
+      assert.match(clone(remote).join(), /Clones of C:\\GIT\\test-detective outside it: C:\\GIT\\copy\\\.git/, remote);
+    }
+    assert.match(siblingBlockers(sibling({ gitDirs: [{ path: 'C:\\GIT\\mirror.git', remotes: [REMOTE], configRead: true }] })).join(), /Clones .*mirror\.git/, 'a bare mirror (no working tree) too');
+    for (const remote of ['https://github.com/nativosa/test-detective-other.git', 'https://github.com/someone/test-detective.git', 'C:/GIT/test-detective-2']) assert.deepEqual(clone(remote), [], remote);
+    assert.equal(normalizeRemote('https://user:token@GitHub.com/a/b.git/'), 'github.com/a/b');
+    assert.equal(normalizeRemote('git@github.com:a/b.git'), 'github.com/a/b');
+    assert.equal(normalizeRemote('C:\\GIT\\Repo\\'), 'c:\\git\\repo');
+  });
+
+  test('worktrees and submodules of the repository outside it block; its own worktrees inside it, and other repositories\' .git files, do not', () => {
+    assert.match(siblingBlockers(sibling({ gitLinks: [{ path: 'C:\\GIT\\wt\\.git', target: 'C:\\GIT\\test-detective\\.git\\worktrees\\wt' }] })).join(), /\.git files outside the protected repository that lead into its history/);
+    assert.match(siblingBlockers(sibling({ gitLinks: [{ path: 'C:\\GIT\\wt\\.git', target: 'C:/GIT/test-detective/.git/modules/x' }] })).join(), /lead into its history/, 'forward slashes as git writes them');
+    assert.match(siblingBlockers(sibling({ gitLinks: [{ path: 'C:\\GIT\\wt\\.git', target: null }] })).join(), /can't be read: C:\\GIT\\wt\\\.git -> \?/);
+    assert.deepEqual(siblingBlockers(sibling({ gitLinks: [{ path: 'C:\\GIT\\other-repo\\sub\\.git', target: 'C:\\GIT\\other-repo\\.git\\modules\\sub' }] })), []);
+    assert.match(siblingBlockers(inventory((inv) => (inv.protectedRepo.worktrees = ['D:\\work\\td-wt']))).join(), /Linked worktrees of C:\\GIT\\test-detective outside the deny root: D:\\work\\td-wt/, 'registered worktrees anywhere on the machine');
+    assert.match(siblingBlockers(inventory((inv) => (inv.protectedRepo.worktrees = [null]))).join(), /unreadable gitdir/);
+    assert.deepEqual(siblingBlockers(inventory((inv) => (inv.protectedRepo.worktrees = ['C:\\GIT\\test-detective\\.work\\wt']))), []);
+    assert.match(siblingBlockers(inventory((inv) => (inv.protectedRepo.git = 'file'))).join(), /is a file \(a linked worktree or submodule\): its history lives outside the deny root/);
+    assert.match(siblingBlockers(inventory((inv) => (inv.protectedRepo.alternates = true))).join(), /alternates exists/);
+    assert.match(siblingBlockers(inventory((inv) => (inv.protectedRepo.remotes = []))).join(), /has no remote, so clones of it next to it can't be recognized/);
+  });
+
+  test('fail closed: nothing searched, unlistable folders, a cut list, an unreadable git config, a link out of the searched folder or another searched folder never pass as "no copies"', () => {
+    const cases: [Partial<SiblingScan>, RegExp][] = [
+      [{ root: null, skipped: 'the repository sits directly under a drive root' }, /were not searched for copies: the repository sits directly under a drive root/],
+      [{ errors: 2 }, /2 folders under C:\\GIT could not be listed; copies there are unknown/],
+      [{ truncated: true }, /found more entries than it lists/],
+      [{ gitDirs: [{ path: 'C:\\GIT\\locked\\.git', remotes: [], configRead: false }] }, /config couldn't be read \(a clone can't be ruled out\)/],
+      [{ reparsePoints: [{ path: 'C:\\GIT\\elsewhere', target: 'D:\\backup' }] }, /lead out of the searched folder .*D:\\backup/],
+      [{ reparsePoints: [{ path: 'C:\\GIT\\x\\l', target: null }] }, /lead out of the searched folder/],
+      [{ root: 'C:\\Other' }, /searched C:\\Other, not C:\\GIT/],
+    ];
+    for (const [edit, message] of cases) {
+      const inv = sibling(edit);
+      assert.match(siblingBlockers(inv).join(), message, JSON.stringify(edit));
+      assert.ok(failed(applied((a) => (a.siblingScan = inv.siblingScan))).includes('sibling-copies'), JSON.stringify(edit));
+    }
+    for (const target of ['C:\\GIT\\other-repo', 'C:\\GIT\\test-detective', '..\\other-repo']) {
+      assert.deepEqual(siblingBlockers(sibling({ reparsePoints: [{ path: 'C:\\GIT\\x\\l', target }] })), [], `a link to ${target} stays inside what is searched or denied`);
+    }
+    assert.ok(isWithin('\\\\?\\C:\\GIT\\Test-Detective\\.git\\x', 'C:\\GIT\\test-detective'));
+    assert.ok(!isWithin('C:\\GIT\\test-detective-2', 'C:\\GIT\\test-detective'), 'a prefix is not containment');
+  });
+
+  test('sensitive-looking files next to the repository: readable or undecided ones warn at planning and fail Verify (so nothing launches); denied ones pass', () => {
+    const file = (aces: Ace[], edit: Partial<PathInventory> = {}) => ({ ...pathInv('C:\\GIT\\other-repo\\.env.local', aces), ...edit });
+    const readable = cleanSiblings({ sensitiveFiles: [file([admins, system, users(true, 0), authUsers(0)])] });
+    const plan = planSetup(inventory((inv) => (inv.siblingScan = readable)));
+    assert.equal(plan.blocked, false, 'installing the account launches nothing');
+    assert.match(plan.findings.find((f) => f.topic === 'sensitive-files')!.message, /could read sensitive-looking files next to the repository: C:\\GIT\\other-repo\\\.env\.local \(BUILTIN\\Users: Allow ReadAndExecute/);
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = readable))), ['sensitive-files']);
+    const denied = cleanSiblings({ sensitiveFiles: [file([groupAce('Deny', RIGHTS.FULL_CONTROL, false, 0), admins, system, users(true, 0), authUsers(0)])] });
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = denied))), []);
+    const ownerOnly = cleanSiblings({ sensitiveFiles: [file([{ ...dev, inherited: false, inheritance: 0 }, { ...system, inherited: false, inheritance: 0 }], { protected: true })] });
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = ownerOnly))), [], 'a file only the developer and SYSTEM can read');
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = cleanSiblings({ sensitiveFiles: [file([], { protected: null, owner: null, ownerSid: null })] })))), ['sensitive-files'], 'an unreadable ACL is undecided');
+    const helper = ace('TESTPC\\helpers', 'S-1-5-21-1-2-3-4444', 'Allow', RIGHTS.READ_AND_EXECUTE, false, 0);
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = cleanSiblings({ sensitiveFiles: [file([helper])] })))), ['sensitive-files'], 'a grant to an unclassified principal is undecided');
   });
 });
 
@@ -608,31 +758,52 @@ describe('I4: the elevated planner entry point imports only the planner', () => 
 });
 
 describe('setup.ps1 on disposable folders (no account, group, ACL or real application file is touched)', { skip: process.platform !== 'win32' && 'Windows only', timeout: 600_000 }, () => {
-  /** A disposable LOCALAPPDATA, deny root and sandbox root; random principal names that don't exist. */
-  async function sandbox(t: { after: (fn: () => Promise<void>) => void }) {
+  /**
+   * setup.ps1 has no -DenyRoot (R4b Step 1D.2E): it protects the repository it lives in. So each run
+   * uses a disposable fake repository holding byte-identical copies of setup.ps1 and its planner,
+   * with node_modules as a junction to the real one (never followed by the scans, removed first on
+   * cleanup), next to nothing else; plus a disposable LOCALAPPDATA and sandbox root, and random
+   * principal names that don't exist.
+   */
+  async function sandbox(t: { after: (fn: () => Promise<void>) => void }, repoName = 'repo') {
     const tmp = await mkdtemp(path.join(tmpdir(), 'td-setup-test-'));
-    t.after(() => rm(tmp, { recursive: true, force: true }));
-    const deny = path.join(tmp, 'deny');
-    await mkdir(path.join(deny, 'repo-a', 'sub'), { recursive: true });
-    await mkdir(path.join(deny, 'repo-b'), { recursive: true });
-    await writeFile(path.join(deny, 'repo-a', 'sub', 'file.txt'), 'x');
+    const parent = path.join(tmp, 'parent');
+    const repo = path.join(parent, repoName);
+    for (const f of ['scripts/eval-sandbox/setup.ps1', 'src/eval/sandbox/setup-cli.ts', 'src/eval/sandbox/setup-plan.ts', 'src/eval/sandbox/config.ts', 'package.json']) {
+      await mkdir(path.dirname(path.join(repo, f)), { recursive: true });
+      await copyFile(path.join(REPO_ROOT, f), path.join(repo, f));
+    }
+    const modules = path.join(repo, 'node_modules');
+    await symlink(path.join(REPO_ROOT, 'node_modules'), modules, 'junction');
+    t.after(async () => {
+      await rmdir(modules);
+      assert.ok(existsSync(path.join(REPO_ROOT, 'node_modules', 'zod')), 'the real node_modules is untouched');
+      await rm(tmp, { recursive: true, force: true });
+    });
+    await mkdir(path.join(repo, '.git'));
+    await writeFile(path.join(repo, '.git', 'config'), '[remote "origin"]\r\n\turl = https://example.invalid/td-fake.git\r\n');
+    await mkdir(path.join(repo, 'repo-a', 'sub'), { recursive: true });
+    await mkdir(path.join(repo, 'repo-b'), { recursive: true });
+    await writeFile(path.join(repo, 'repo-a', 'sub', 'file.txt'), 'x');
+    const script = path.join(repo, 'scripts', 'eval-sandbox', 'setup.ps1');
     const appData = path.join(tmp, 'appdata');
     await mkdir(appData);
     const name = `tdt${Date.now().toString(36).slice(-6)}`;
-    const args = ['-Account', `${name}a`, '-Group', `${name}g`, '-SandboxRoot', path.join(tmp, 'sandbox'), '-DenyRoot', deny];
+    const args = ['-Account', `${name}a`, '-Group', `${name}g`, '-SandboxRoot', path.join(tmp, 'sandbox')];
     const secret = path.join(appData, 'test-detective');
-    const run = async (extra: string[], base: string[] = args) => {
+    const run = async (extra: string[], base: string[] = args, file = script) => {
       try {
-        const { stdout, stderr } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SETUP_SCRIPT, ...base, ...extra], { env: { ...process.env, LOCALAPPDATA: appData }, windowsHide: true, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+        const { stdout, stderr } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file, ...base, ...extra], { env: { ...process.env, LOCALAPPDATA: appData }, windowsHide: true, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
         return { code: 0, stdout, stderr };
       } catch (error) {
         const e = error as { code: number; stdout: string; stderr: string };
         return { code: e.code, stdout: e.stdout, stderr: e.stderr };
       }
     };
-    const sddl = async () => (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${deny}').Sddl; (Get-Acl -LiteralPath '${path.join(deny, 'repo-a', 'sub', 'file.txt')}').Sddl`], { windowsHide: true })).stdout;
-    return { tmp, deny, appData, secret, name, args, run, sddl, sandboxRoot: path.join(tmp, 'sandbox') };
+    const sddl = async () => (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${repo}').Sddl; (Get-Acl -LiteralPath '${path.join(repo, 'repo-a', 'sub', 'file.txt')}').Sddl`], { windowsHide: true })).stdout;
+    return { tmp, parent, repo, script, appData, secret, name, args, run, sddl, sandboxRoot: path.join(tmp, 'sandbox') };
   }
+  const REPO_ENTRIES = ['.git', 'node_modules', 'package.json', 'repo-a', 'repo-b', 'scripts', 'src'];
 
   test('plan, -WhatIf and refusals: no account, group, folder, file or ACL appears; arbitrary destinations are not accepted', async (t) => {
     const s = await sandbox(t);
@@ -642,7 +813,8 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     const parsed = JSON.parse(plan.stdout) as { sha256: string; actions: { kind: string; description: string }[]; blocked: boolean };
     assert.equal(parsed.blocked, false);
     assert.deepEqual(parsed.actions.map((a) => a.kind), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder']);
-    assert.match(parsed.actions[4]!.description, /: 4 items in 2 top-level entries \(repo-a, repo-b\)/, 'the scope names every top-level entry');
+    assert.match(parsed.actions[4]!.description, new RegExp(`on ${s.repo.replaceAll('\\', '\\\\')}, inherited`), 'the deny root is the repository the script lives in');
+    assert.match(parsed.actions[4]!.description, new RegExp(`Scope: the protected repository .* only: \\d+ items in 7 top-level entries \\(${REPO_ENTRIES.join(', ').replaceAll('.', '\\.')}\\)\\. Folders next to it under .* are not denied`), 'the scope names every top-level entry');
 
     const noHash = await s.run(['-Apply']);
     assert.equal(noHash.code, 1);
@@ -651,53 +823,63 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.equal(wrongHash.code, 1);
     assert.match(wrongHash.stderr, /plan changed since it was reviewed/);
     assert.equal((await s.run(['-WhatIf'])).code, 1, '-WhatIf without -Apply/-Remove is refused, not silently ignored');
-    for (const param of ['-CredentialFile', '-StateFile', '-TokenFile']) {
+    for (const param of ['-CredentialFile', '-StateFile', '-TokenFile', '-DenyRoot']) {
       const r = await s.run([param, path.join(s.tmp, 'elsewhere.json')]);
       assert.notEqual(r.code, 0, `${param} is not a parameter`);
     }
+    assert.notEqual((await s.run(['-DenyRoot', s.parent])).code, 0, 'no other deny root (here the old design, the folder above the repository) can be named');
 
     const whatIf = await s.run(['-Apply', '-WhatIf', '-PlanSha256', parsed.sha256]);
     assert.equal(whatIf.code, 0, whatIf.stderr);
     assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, 8, 'every planned change is described');
 
-    assert.equal(await s.sddl(), before, 'the deny folder ACLs are byte-identical');
-    assert.deepEqual((await readdir(s.tmp)).sort(), ['appdata', 'deny'], 'no sandbox folder was created');
+    assert.equal(await s.sddl(), before, 'the repository ACLs are byte-identical');
+    assert.deepEqual((await readdir(s.tmp)).sort(), ['appdata', 'parent'], 'no sandbox folder was created');
     assert.deepEqual(await readdir(s.appData), [], 'no credential, journal or token was written');
     const again = JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string };
     assert.equal(again.sha256, parsed.sha256, 'nothing changed in between');
-    await writeFile(path.join(s.deny, 'repo-c.txt'), '');
+    await mkdir(path.join(s.parent, 'unrelated-repo', 'src'), { recursive: true });
+    assert.equal((JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string }).sha256, parsed.sha256, 'work next to the repository does not change the reviewed hash');
+    await writeFile(path.join(s.repo, 'repo-c.txt'), '');
     assert.notEqual((JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string }).sha256, parsed.sha256, 'a new top-level entry changes the reviewed hash');
   });
 
-  test('the deny and sandbox roots use their on-disk spelling: casing and an 8.3 alias give the same plan and hash; "." and ".." are refused', async (t) => {
-    const s = await sandbox(t);
-    const deny = path.join(s.tmp, 'Deny Root Mixed');
-    await mkdir(path.join(deny, 'Repo-A'), { recursive: true });
+  test('the deny root is the repository the script lives in, in its on-disk spelling: casing and an 8.3 alias of the script path give one plan; a junction on the path blocks; "." and ".." are refused', async (t) => {
+    const s = await sandbox(t, 'Repo Root Mixed');
     await mkdir(path.join(s.tmp, 'Sandbox Root'));
-    const withRoots = (denyRoot: string, sandboxRoot = path.join(s.tmp, 'Sandbox Root', 'td')) =>
-      s.args.map((a, i) => (s.args[i - 1] === '-DenyRoot' ? denyRoot : s.args[i - 1] === '-SandboxRoot' ? sandboxRoot : a));
-    const short = (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${deny}').ShortPath`], { windowsHide: true })).stdout.trim();
-    const spellings = [deny, deny.toLowerCase(), deny.toUpperCase(), `${deny[0]!.toLowerCase()}${deny.slice(1)}`];
-    if (path.basename(short) !== path.basename(deny)) spellings.push(short);
+    const withSandbox = (sandboxRoot: string) => s.args.map((a, i) => (s.args[i - 1] === '-SandboxRoot' ? sandboxRoot : a));
+    const base = withSandbox(path.join(s.tmp, 'Sandbox Root', 'td'));
+    const short = (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${s.repo}').ShortPath`], { windowsHide: true })).stdout.trim();
+    const tail = path.relative(s.repo, s.script);
+    const scripts = [s.script, s.script.toLowerCase(), s.script.toUpperCase()];
+    if (path.basename(short) !== path.basename(s.repo)) scripts.push(path.join(short, tail));
     else t.diagnostic('8.3 names are disabled on this volume; the alias case is skipped');
 
     const plans: { sha256: string; actions: { kind: string; description: string }[] }[] = [];
-    for (const spelling of spellings) {
-      const r = await s.run(['-Json'], withRoots(spelling));
-      assert.equal(r.code, 0, r.stderr);
+    for (const file of scripts) {
+      const r = await s.run(['-Json'], base, file);
+      assert.equal(r.code, 0, `${file}: ${r.stderr}`);
       plans.push(JSON.parse(r.stdout) as (typeof plans)[number]);
     }
-    assert.ok(plans.every((p) => p.sha256 === plans[0]!.sha256), `every spelling gives one plan identity (${spellings.length} spellings)`);
-    assert.match(plans[0]!.actions.find((a) => a.kind === 'add-deny-ace')!.description, new RegExp(`on ${deny.replaceAll('\\', '\\\\')}, inherited`), 'the deny root is named with its on-disk casing');
-    assert.match(plans[0]!.actions.find((a) => a.kind === 'add-deny-ace')!.description, /: 1 items in 1 top-level entries \(Repo-A\)/, 'same scope: item count and top-level entries');
+    assert.ok(plans.every((p) => p.sha256 === plans[0]!.sha256), `every spelling gives one plan identity (${scripts.length} spellings)`);
+    assert.match(plans[0]!.actions.find((a) => a.kind === 'add-deny-ace')!.description, new RegExp(`on ${s.repo.replaceAll('\\', '\\\\')}, inherited`), 'the deny root is named with its on-disk casing');
 
-    const inv = Inventory.parse(JSON.parse((await s.run(['-InventoryOnly'], withRoots(deny.toUpperCase(), path.join(s.tmp, 'SANDBOX ROOT', 'td')))).stdout));
-    assert.equal(inv.config.denyRoot, deny);
-    assert.equal(inv.denyRoot.path, deny);
+    const inv = Inventory.parse(JSON.parse((await s.run(['-InventoryOnly'], withSandbox(path.join(s.tmp, 'SANDBOX ROOT', 'td')), s.script.toUpperCase())).stdout));
+    assert.equal(inv.config.repoRoot, s.repo);
+    assert.equal(inv.config.denyRoot, s.repo);
+    assert.equal(inv.denyRoot.path, s.repo);
+    assert.deepEqual(inv.denyRootLinks, []);
     assert.equal(inv.config.root, path.join(s.tmp, 'Sandbox Root', 'td'), 'an existing prefix takes its on-disk casing, the missing tail stays as given');
 
-    for (const bad of [`${deny}\\..\\Deny Root Mixed`, `${deny}\\.`, `${deny}.`]) {
-      const r = await s.run(['-Json'], withRoots(bad));
+    // The same repository reached through a junction: the ACE would land on the link's target under another name.
+    const via = path.join(s.tmp, 'via');
+    await symlink(s.parent, via, 'junction');
+    const linked = await s.run(['-Json'], base, path.join(via, 'Repo Root Mixed', tail));
+    assert.equal(linked.code, 2, linked.stderr);
+    assert.match(blockers(JSON.parse(linked.stdout) as Plan).join(), new RegExp(`reached through a link \\(${via.replaceAll('\\', '\\\\')}\\)`));
+
+    for (const bad of [`${s.tmp}\\..\\x`, `${s.tmp}\\.`, `${s.tmp}.`]) {
+      const r = await s.run(['-Json'], withSandbox(bad));
       assert.equal(r.code, 1, `${bad} is refused`);
       assert.match(r.stderr, /is not allowed|Not an absolute drive path/);
     }
@@ -708,21 +890,61 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     const s = await sandbox(t);
     await mkdir(path.join(s.sandboxRoot, 'runtime', 'bin'), { recursive: true });
     await writeFile(path.join(s.sandboxRoot, 'runtime', 'bin', 'stage2.mjs'), '');
-    await symlink(path.join(s.deny, 'repo-b'), path.join(s.deny, 'repo-a', 'link'), 'junction');
+    await symlink(path.join(s.repo, 'repo-b'), path.join(s.repo, 'repo-a', 'link'), 'junction');
     const r = await s.run(['-InventoryOnly']);
     assert.equal(r.code, 0, r.stderr);
     const inv = Inventory.parse(JSON.parse(r.stdout));
     const childScan = inv.childScan;
     assert.equal(childScan.errors, 0);
-    assert.deepEqual([...childScan.topLevel].sort(), ['repo-a', 'repo-b']);
+    assert.deepEqual([...childScan.topLevel].sort(), REPO_ENTRIES);
     assert.equal(childScan.shapes.reduce((n, sh) => n + sh.count, 0) + childScan.reparsePoints.length, childScan.scanned, 'complete: every item counted once');
-    assert.equal(childScan.scanned, 5);
-    assert.deepEqual(childScan.reparsePoints.map((p) => p.path), [path.join(s.deny, 'repo-a', 'link')]);
+    assert.deepEqual(childScan.reparsePoints.map((p) => p.path).sort(), [path.join(s.repo, 'node_modules'), path.join(s.repo, 'repo-a', 'link')].sort(), 'links are listed, never followed');
+    assert.deepEqual(inv.protectedRepo, { git: 'dir', remotes: ['https://example.invalid/td-fake.git'], worktrees: [], alternates: false });
+    assert.equal(inv.siblingScan.root, s.parent);
+    assert.equal(inv.siblingScan.scanned, 0, 'the repository itself is not part of the sibling search');
+    assert.equal(inv.siblingScan.errors, 0);
     assert.ok(childScan.shapes.every((sh) => sh.aces.every((a) => a.sid !== inv.developer.sid && a.sid !== 'S-1-5-18')), 'trusted principals are left out of the shapes');
     assert.equal(inv.sandbox.runtimeScan.scanned, 2);
     assert.equal(inv.state, null);
     assert.equal(inv.credentialUserName, null);
     assert.deepEqual(blockers(planSetup(inv)).map((b) => b.replace(s.tmp, '<tmp>')), ['<tmp>\\sandbox already exists and was not created by this script. Not taking it over.', '<tmp>\\sandbox\\runtime already exists and was not created by this script. Not taking it over.'], 'only the pre-made sandbox folders block');
+  });
+
+  test('R4b Step 1D.2E: copies of the answers next to the repository are found by name and block installation; contents and credentials never reach the output', async (t) => {
+    const s = await sandbox(t);
+    const P = s.parent;
+    await mkdir(path.join(P, 'copy', 'evals', 'scenarios', 'S01'), { recursive: true });
+    await writeFile(path.join(P, 'copy', 'evals', 'scenarios', 'S01', 'truth.json'), '{"canary":"TD-TRUTH-CONTENT-1d2e"}');
+    await mkdir(path.join(P, 'wt'));
+    await writeFile(path.join(P, 'wt', '.git'), `gitdir: ${path.join(s.repo, '.git', 'worktrees', 'wt')}\n`);
+    for (const d of ['objects', 'refs']) await mkdir(path.join(P, 'mirror.git', d), { recursive: true });
+    await writeFile(path.join(P, 'mirror.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(path.join(P, 'mirror.git', 'config'), '[remote "origin"]\n\turl = https://someone:TD-SECRET-TOKEN-1d2e@example.invalid/td-fake.git\n');
+    await mkdir(path.join(P, 'other', 'node_modules', 'pkg'), { recursive: true });
+    await writeFile(path.join(P, 'other', '.env.local'), 'API_KEY=TD-ENV-CONTENT-1d2e');
+    await writeFile(path.join(P, 'other', '.env.example'), 'API_KEY=');
+    await writeFile(path.join(P, 'other', 'node_modules', 'pkg', 'test.pem'), 'x');
+
+    const r = await s.run(['-Json']);
+    assert.equal(r.code, 2, r.stderr);
+    const plan = JSON.parse(r.stdout) as Plan;
+    assert.equal(plan.blocked, true);
+    assert.deepEqual(plan.actions, [], 'nothing is planned while a copy exists');
+    const found = blockers(plan).join('\n');
+    assert.match(found, new RegExp(`truth\\.json outside the protected repository: ${path.join(P, 'copy', 'evals', 'scenarios', 'S01', 'truth.json').replaceAll('\\', '\\\\').replaceAll('.', '\\.')}`));
+    assert.match(found, /evals\\scenarios folders outside the protected repository/);
+    assert.match(found, new RegExp(`Clones of .* outside it: ${path.join(P, 'mirror.git').replaceAll('\\', '\\\\').replaceAll('.', '\\.')}`), 'a bare mirror, by its remote (credentials stripped)');
+    assert.match(found, new RegExp(`\\.git files outside the protected repository that lead into its history .*${path.join(P, 'wt', '.git').replaceAll('\\', '\\\\').replaceAll('.', '\\.')}`), 'a linked worktree');
+    assert.equal(plan.findings.find((f) => f.topic === 'sensitive-files'), undefined, 'listed below, but only the developer can read it (TEMP is private), so nothing to report');
+
+    const invText = (await s.run(['-InventoryOnly'])).stdout;
+    const inv = Inventory.parse(JSON.parse(invText));
+    assert.deepEqual(inv.siblingScan.sensitiveFiles.map((f) => f.path), [path.join(P, 'other', '.env.local')], 'templates and node_modules are not listed');
+    assert.deepEqual(inv.siblingScan.gitDirs.map((g) => [g.path, g.remotes, g.configRead]), [[path.join(P, 'mirror.git'), ['https://example.invalid/td-fake.git'], true]]);
+    for (const out of [r.stdout, r.stderr, invText]) {
+      for (const marker of ['TD-TRUTH-CONTENT', 'TD-SECRET-TOKEN', 'TD-ENV-CONTENT']) assert.ok(!out.includes(marker), `${marker} never appears`);
+    }
+    assert.deepEqual(await readdir(s.appData), [], 'nothing was written');
   });
 
   async function syntheticState(s: Awaited<ReturnType<typeof sandbox>>, edit: (state: Record<string, unknown>) => void = () => {}) {
@@ -736,7 +958,7 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
       computer: process.env.COMPUTERNAME,
       account: { name: `${s.name}a`, sid: 'S-1-5-21-1-2-3-99901', nonce: U_NONCE },
       group: { name: `${s.name}g`, sid: 'S-1-5-21-1-2-3-99902', nonce: G_NONCE },
-      denyAces: [{ path: s.deny, sid: 'S-1-5-21-1-2-3-99902', rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }],
+      denyAces: [{ path: s.repo, sid: 'S-1-5-21-1-2-3-99902', rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }],
       folders: [s.sandboxRoot, path.join(s.sandboxRoot, 'runtime'), path.join(s.sandboxRoot, 'work')],
       credentialFile: path.join(s.secret, 'eval-account.xml'),
       pending: null,

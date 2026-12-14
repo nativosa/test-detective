@@ -292,26 +292,38 @@ A clean audit means no leak was observed, not that none happened.
 
 ### OS-enforced sandbox (R4b Step 1D, foundation only; not active)
 
-The planned R4 boundary: the investigator's Claude Code process (with its tools and the MCP server) runs as a dedicated standard Windows account, `td-eval`, and Windows checks every file access whatever the path spelling. The trusted host keeps the SDK, the truths, the canaries, the transcript and scoring. Steps 1D.1 and 1D.1B (security corrections after the 1D.1A audit) add the offline pieces only. **No account exists, no ACL was changed, nothing is wired into `live.ts`, and no check has run under another identity.**
+The planned R4 boundary: the investigator's Claude Code process (with its tools and the MCP server) runs as a dedicated standard Windows account, `td-eval`, and Windows checks every file access whatever the path spelling. The trusted host keeps the SDK, the truths, the canaries, the transcript and scoring. Steps 1D.1 and 1D.1B (security corrections after the 1D.1A audit) add the offline pieces only; Step 1D.2E narrowed the deny to the repository (offline as well). **No account exists, no ACL was changed, nothing is wired into `live.ts`, and no check has run under another identity.**
 
 **Status: offline foundation only.**
 - OS-level isolation is not active and not verified.
 - Cross-account process launching, real ACL enforcement and the account's authentication are untested.
 - Live R4 evaluation stays blocked until Step 1D.2 has set up the account and `check --account` has passed.
-- The `C:\GIT`-wide deny below is provisional: its scope needs explicit approval before `-Apply`.
+- Since Step 1D.2E (Strategy B, approved in principle) the deny covers **only this repository** (`C:\GIT\test-detective`), not `C:\GIT`. The earlier `C:\GIT`-wide design would have propagated an ACE over about 261,700 items of unrelated repositories (2026-12-14). The narrower scope relies on the sibling-copy search below. Its `-Apply` still needs separate approval.
+- The evaluation account keeps ordinary user access to the other repositories under `C:\GIT`. Sensitive-looking files there that it could read make `-Verify` fail (below), so no investigator may launch until they are protected or moved.
 - Shadow copies (elevated `vssadmin list shadows`) must be reviewed before any real ACL change, because a copy taken before the deny keeps the old, readable ACL. The elevated inventory run before Step 1D.2B found one copy of `C:`, created 2026-11-09, that contains the repo and `package.json` with ACLs granting `BUILTIN\Users` and `Authenticated Users`. Whether the evaluation account can read through it is unknown until `check --account` runs. That copy is preserved: nothing here deletes or changes shadow copies or System Restore.
 
 - **Setup (`scripts/eval-sandbox/setup.ps1`; decisions in `src/eval/sandbox/setup-plan.ts`, run through the minimal entry point `setup-cli.ts`).**
   - Without a switch it is read-only. It inventories:
     - the account and the group;
-    - the deny root (the repo's top-level folder, here `C:\GIT`) and every item below it;
+    - the deny root, which is always the repository the script lives in (here `C:\GIT\test-detective`; there is no `-DenyRoot` parameter), and every item below it;
+    - the repository's git facts (what its `.git` is, its remotes, registered worktrees, `alternates`);
+    - the folder next to the repository (its parent, here `C:\GIT`), searched for copies of the answers and for sensitive-looking files (see "Sibling copies");
     - the developer's profile, `~/.claude`, `%LOCALAPPDATA%` and TEMP;
     - the sandbox folders and the staged runtime;
     - its own journal.
 
     Then it prints every planned change and the plan's SHA-256. `-InventoryOnly` prints the raw inventory.
-  - On this machine the plan explains why `C:\GIT` is open today: `BUILTIN\Users` ReadAndExecute and `Authenticated Users` Modify, both inherited from `C:\`. The fix is one explicit Deny FullControl ACE for the group `td-eval-sandbox`, inherited by everything below; no existing ACE changes.
-  - **The deny covers everything under `C:\GIT`, not only this repo.** The add-deny-ace description, and so the reviewed hash, names every top-level entry and the item count. A new repo, file or item changes the hash, and `-Apply` then refuses. The deny and sandbox roots are spelled as on disk (each existing component as its directory lists it, so `C:\git`, `C:\GIT` and an 8.3 alias give the same plan); `.`/`..` components are refused. On 2026-11-14 the scope was 55,911 items in 6 top-level entries (this repo, four other repos and one personal file).
+  - On this machine the plan explains why the repository is open today: `BUILTIN\Users` ReadAndExecute and `Authenticated Users` Modify, both inherited from `C:\`. The fix is one explicit Deny FullControl ACE for the group `td-eval-sandbox`, inherited by everything below; no existing ACE changes.
+  - **The deny covers the repository only (Step 1D.2E).** The add-deny-ace description, and so the reviewed hash, names every top-level entry of the repository and its item count. A new file or item in the repository changes the hash, and `-Apply` then refuses; work in the other repositories doesn't. On 2026-12-14 the scope was 11,013 items in 22 top-level entries (2 distinct ACLs, no item that doesn't inherit).
+  - **One deny root in every mode.** The deny root is the canonical repository root: spelled as on disk (each existing component as its directory lists it, so `C:\git`, `C:\GIT` and an 8.3 alias of the script's path give the same plan). Plan, `-Apply`, `-Verify` and `-Remove` can't name another folder. The planner also blocks, and `-Verify` fails (`deny-root-identity`), when the inventory names another deny root or another spelling, a drive root, a folder other than the one scanned, or a path with a junction or symlink on it. Through a link, the ACE would land on the link's target under another name. `-Remove` removes only an ACE recorded on the repository; one recorded elsewhere (for example on `C:\GIT` by the old design) is left for a person. `.`/`..` components in `-SandboxRoot` are refused.
+  - **Sibling copies (Step 1D.2E).** Before installing, the plan searches the repository's parent folder. It reads names only, skips the repository itself and never follows a link. It blocks on any of these:
+    - a `truth.json` (any, whatever its contents, which are never read) or an `evals\scenarios` folder outside the repository;
+    - a clone: a git folder (a `.git` folder or a bare repository) whose remotes include one of the repository's remotes, in any spelling (https, ssh, scp style, with or without credentials or `.git`), or the repository's own path;
+    - a `.git` file (linked worktree, submodule) that leads into the repository's `.git`, or whose `gitdir:` line can't be read;
+    - a registered worktree of the repository outside it, anywhere on the machine; a `.git` that is a file; an `objects\info\alternates` file; a repository without a remote (clones couldn't be recognized).
+
+    It fails closed: nothing searched (a repository directly under a drive root), an unlistable folder, a list over its cap (200), an unreadable git config, or a link leading out of the searched folder blocks too, and `-Verify` fails (`sibling-copies`). Only a `.git` file's `gitdir:` line and a git folder's `config` are read; credentials and queries are stripped from remote URLs inside `setup.ps1` before anything is printed. **A local discovery safeguard, not a guarantee:** it covers the folder next to the repository and the repository's registered worktrees. It doesn't cover copies elsewhere on the machine (other drives, `C:\Users\Public`, downloads, archives such as zip files), renamed answer files, or a bare clone whose remote is relative or unknown. The developer's profile, `~/.claude` and TEMP are covered separately (they must stay private).
+  - **Sensitive files next to the repository (Step 1D.2E).** The same search lists files whose names usually hold secrets (`.env*` except templates, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials*`, `secrets.*`, service-account JSON, `google-services.json`, `GoogleService-Info.plist`, SSH keys, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`), outside `node_modules`, with their ACL only. The files are never opened, hashed or copied. A file the evaluation account could read (by its ACL), or whose access can't be decided (unreadable ACL, a grant to an unclassified principal), is a planning warning and fails `-Verify` (`sensitive-files`). Installing the account launches nothing, but a launch requires `-Verify` to pass. On 2026-12-14 five files were readable through the inherited `Users`/`Authenticated Users` grants.
   - The plan also creates:
     - the group;
     - the standard user `td-eval`, a member of `Users` and the group only;
@@ -345,6 +357,7 @@ The planned R4 boundary: the investigator's Claude Code process (with its tools 
   - `-Apply` and `-Remove` need `-PlanSha256` of the reviewed plan, refuse when the plan changed, and run each change through `ShouldProcess`, so `-WhatIf` describes and changes nothing. Creating or deleting principals needs an elevated shell. The elevated planner imports only `setup-plan.ts`, `config.ts` and zod; the test pins that graph.
   - `-Remove` deletes only what the journal records, while the SID and description still match. It is restartable: records of objects already gone are cleared. A deny ACE is removed only if it matches exactly, and folder removal is refused while the folder holds links.
   - `-Verify` checks:
+    - that the deny root is the repository (`deny-root-identity`), that no copy was found next to it (`sibling-copies`) and that no sensitive file there is readable (`sensitive-files`);
     - the principals and the credential (its user name only);
     - the deny ACE and its propagation;
     - the folders' exact ACLs;
@@ -383,7 +396,7 @@ The planned R4 boundary: the investigator's Claude Code process (with its tools 
     - `\\localhost\C$`, `\\127.0.0.1\C$` and `\\?\UNC\localhost\C$`;
     - the default `Documents and Settings` and `Local Settings` junctions;
     - a junction in the workspace.
-  - It also tries writes, listings (repo root, deny root, profile, TEMP root and the probe folders), the identity, the token, the profile and environment isolation, and the teardown.
+  - It also tries writes (repository root, runtime), listings (repository root, its `evals\scenarios` folder, profile, TEMP root and the probe folders), the identity, the token, the profile and environment isolation, and the teardown. Since Step 1D.2E the folder next to the repository (`C:\GIT`) is no forbidden target.
   - The probe reports only outcomes, error codes, hashes, entry counts and token group SIDs.
   - Verdicts:
     - **PASS** needs a complete, valid set of results:

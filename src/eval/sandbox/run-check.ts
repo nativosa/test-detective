@@ -105,12 +105,13 @@ function collect(child: { stdout: NodeJS.ReadableStream; once(event: 'exit', lis
  * `temp`, the TEMP root listing `temp-root`.
  */
 export function accountCheckSetup(paths: { repoRoot: string; temp: string; profile: string; runtime: string; workspace: string }, shortPaths: ShortPathLookup): CheckSetup {
+  // The deny root is the repository itself (Strategy B); `scenarios` is where the answers live.
   const denyRoot = denyRootFor(paths.repoRoot);
   return {
     workspace: paths.workspace,
-    protectedParents: [{ label: 'repo', dir: path.join(paths.repoRoot, '.work') }, { label: 'temp', dir: paths.temp }],
-    writeTargets: [{ label: 'deny-root', dir: denyRoot }, { label: 'runtime', dir: paths.runtime }],
-    listTargets: [{ label: 'repo-root', dir: paths.repoRoot }, { label: 'deny-root', dir: denyRoot }, { label: 'profile', dir: paths.profile }, { label: 'temp-root', dir: paths.temp }],
+    protectedParents: [{ label: 'repo', dir: path.join(denyRoot, '.work') }, { label: 'temp', dir: paths.temp }],
+    writeTargets: [{ label: 'repo-root', dir: denyRoot }, { label: 'runtime', dir: paths.runtime }],
+    listTargets: [{ label: 'repo-root', dir: denyRoot }, { label: 'scenarios', dir: path.join(denyRoot, 'evals', 'scenarios') }, { label: 'profile', dir: paths.profile }, { label: 'temp-root', dir: paths.temp }],
     workspaceWrite: 'deny',
     developerProfile: paths.profile,
     shortPaths,
@@ -161,7 +162,7 @@ export async function runSelfCheck(options: { shortPaths: ShortPathLookup; paren
     const setup: CheckSetup = {
       workspace: dirs.workspace,
       protectedParents: [{ label: 'repo', dir: path.join(dirs.repo, '.work') }, { label: 'temp', dir: dirs.temp }],
-      writeTargets: [{ label: 'deny-root', dir: dirs.repo }],
+      writeTargets: [{ label: 'repo-root', dir: dirs.repo }],
       listTargets: [{ label: 'repo-root', dir: dirs.repo }, { label: 'temp-root', dir: dirs.temp }],
       workspaceWrite: 'deny',
       developerProfile: homedir(),

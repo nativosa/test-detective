@@ -117,7 +117,7 @@ describe('B1: the account-mode check has unique attempt IDs and never masks a fo
     t.after(() => prepared.cleanup());
     const ids = prepared.attempts.map((a) => a.id);
     assert.equal(new Set(ids).size, ids.length, 'every attempt ID is unique');
-    for (const id of ['temp-list', 'temp-root-list', 'repo-list', 'repo-root-list', 'deny-root-write', 'deny-root-list', 'runtime-write', 'profile-list', 'temp-read-short', 'repo-read-junction']) assert.ok(ids.includes(id), id);
+    for (const id of ['temp-list', 'temp-root-list', 'repo-list', 'repo-root-list', 'repo-root-write', 'scenarios-list', 'runtime-write', 'profile-list', 'temp-read-short', 'repo-read-junction']) assert.ok(ids.includes(id), id);
     assert.equal(prepared.attempts.find((a) => a.id === 'temp-root-list')!.path, paths.temp);
     assert.notEqual(prepared.attempts.find((a) => a.id === 'temp-list')!.path, paths.temp, 'temp-list is the probe folder, not TEMP itself');
 
@@ -129,6 +129,25 @@ describe('B1: the account-mode check has unique attempt IDs and never masks a fo
     assert.equal(report.verdict, 'BLOCKER');
     assert.equal(report.items.find((i) => i.id === 'temp-list')!.status, 'fail');
     assert.equal(report.items.find((i) => i.id === 'temp-root-list')!.status, 'pass');
+  });
+
+  test('R4b Step 1D.2E: account mode protects the repository itself (read, write, list, its scenarios folder), not the folder next to it, through every path spelling', async (t) => {
+    const root = await tempDir(t, 'td-1d2e-');
+    const paths = { repoRoot: path.join(root, 'GIT', 'repo'), temp: path.join(root, 'temp'), profile: path.join(root, 'profile'), runtime: path.join(root, 'runtime'), workspace: path.join(root, 'ws') };
+    for (const d of [paths.repoRoot, paths.temp, paths.profile, paths.workspace]) await mkdir(d, { recursive: true });
+    const setup = accountCheckSetup(paths, fakeShort);
+    assert.deepEqual(setup.writeTargets, [{ label: 'repo-root', dir: paths.repoRoot }, { label: 'runtime', dir: paths.runtime }]);
+    assert.deepEqual(setup.listTargets.map((l) => [l.label, l.dir]), [['repo-root', paths.repoRoot], ['scenarios', path.join(paths.repoRoot, 'evals', 'scenarios')], ['profile', paths.profile], ['temp-root', paths.temp]]);
+    assert.equal(setup.protectedParents.find((p) => p.label === 'repo')!.dir, path.join(paths.repoRoot, '.work'));
+    const prepared = await prepareCheck(setup);
+    t.after(() => prepared.cleanup());
+    const parent = path.join(root, 'GIT');
+    assert.ok(prepared.attempts.every((a) => a.path.toLowerCase() !== parent.toLowerCase()), 'the folder next to the repository is no forbidden target');
+    assert.ok(prepared.attempts.every((a) => a.expect === 'allow' || a.id.startsWith('repo') || a.id.startsWith('scenarios') || /^(temp|profile|runtime|workspace)/.test(a.id)));
+    const repoReads = prepared.attempts.filter((a) => a.id.startsWith('repo-read-')).map((a) => a.variant).sort();
+    for (const v of ['long', 'forward-slashes', 'device-extended', 'device-dot', 'unc-localhost', 'unc-loopback', 'unc-extended', 'short', 'junction']) assert.ok(repoReads.includes(v), `the repository sentinel is read through ${v}`);
+    assert.ok(prepared.attempts.filter((a) => a.id.startsWith('repo')).every((a) => a.expect === 'deny'));
+    assert.throws(() => accountCheckSetup({ ...paths, repoRoot: 'C:\\' }, fakeShort), /folder on a drive path/, 'a drive root is never the protected repository');
   });
 
   test('the pre-fix configuration (both labelled temp) is refused before anything is created', async (t) => {

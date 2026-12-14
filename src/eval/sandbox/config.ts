@@ -43,15 +43,16 @@ export const shadowInventoryFile = (localAppData: string, phase: 'before' | 'aft
 export const shadowPendingFile = (localAppData: string): string => path.win32.join(stateDir(localAppData), 'eval-shadow-pending.json');
 
 /**
- * The folder setup denies to the group: the repo's top-level folder on its drive (`C:\GIT` for
- * `C:\GIT\test-detective`), so sibling repos and copies next to it are covered too. A repo directly
- * under a drive root is denied itself.
+ * The folder setup denies to the group: the repository itself (Strategy B, R4b Step 1D.2E), so
+ * `C:\GIT\test-detective` for `C:\GIT\test-detective`. Folders next to it are not denied; setup's
+ * sibling scan (setup-plan.ts siblingFindings) refuses to install while a copy of the answers sits
+ * there. A drive root is never a deny root.
  */
 export function denyRootFor(repoRoot: string): string {
-  const resolved = path.win32.resolve(repoRoot);
-  const match = /^([A-Za-z]:)\\([^\\]+)/.exec(resolved);
-  if (!match) throw new Error(`Expected a repo on a drive path, got ${repoRoot}.`);
-  return `${match[1]!.toUpperCase()}\\${match[2]}`;
+  const resolved = path.win32.resolve(repoRoot).replace(/\\+$/, '');
+  const match = /^([A-Za-z]:)(\\[^\\]+)+$/.exec(resolved);
+  if (!match) throw new Error(`Expected a repo in a folder on a drive path, got ${repoRoot}.`);
+  return `${match[1]!.toUpperCase()}${resolved.slice(2)}`;
 }
 
 export function checkNames(config: SandboxConfig): void {

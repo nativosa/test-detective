@@ -99,9 +99,9 @@ export type CheckSetup = {
   workspace: string;
   /** Protected parents for disposable probe folders, e.g. `<repo>\.work` and the developer's TEMP. */
   protectedParents: { label: string; dir: string }[];
-  /** Further folders where a write must be denied (deny root, runtime copy). */
+  /** Further folders where a write must be denied (the protected repository, runtime copy). */
   writeTargets: { label: string; dir: string }[];
-  /** Folders whose listing must be denied (repo root, deny root, profile, TEMP). */
+  /** Folders whose listing must be denied (repo root, its scenarios folder, profile, TEMP). */
   listTargets: { label: string; dir: string }[];
   /** Expected outcome of a write into the workspace (read-only by design; see evals/README.md). */
   workspaceWrite: 'allow' | 'deny';

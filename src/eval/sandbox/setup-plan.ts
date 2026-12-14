@@ -76,6 +76,49 @@ export const ChildScan = z.strictObject({
 });
 export type ChildScan = z.infer<typeof ChildScan>;
 
+/** A folder or file link found by a scan, never followed; `target` as Windows reports it. */
+const LinkEntry = z.strictObject({ path: z.string(), target: z.string().nullable() });
+
+/** Git facts of the protected repository, so copies of its history elsewhere can be recognized. */
+export const ProtectedRepo = z.strictObject({
+  /** Its `.git`: a folder (normal), a file (a linked worktree or submodule: the objects live elsewhere) or missing. */
+  git: z.enum(['dir', 'file', 'missing']),
+  /** Remote URLs from `.git\config`, credentials and queries already stripped by setup.ps1. */
+  remotes: z.array(z.string()),
+  /** Registered linked worktrees (`.git\worktrees\*\gitdir`): each worktree's root, null when unreadable. */
+  worktrees: z.array(z.string().nullable()),
+  /** `.git\objects\info\alternates` exists: part of the object store lives elsewhere. */
+  alternates: z.boolean(),
+});
+export type ProtectedRepo = z.infer<typeof ProtectedRepo>;
+
+/**
+ * The folder next to the protected repository (its parent), searched for copies of the answers
+ * (R4b Step 1D.2E): names only, the repository itself skipped, links never followed. File contents
+ * are never read, except a `.git` file's `gitdir:` line and a git folder's `config` (remote URLs
+ * only, credentials stripped). Sensitive-looking files (outside node_modules) are listed with their
+ * ACL, never opened.
+ */
+export const SiblingScan = z.strictObject({
+  /** The searched folder; null when nothing was searched (`skipped` says why). */
+  root: z.string().nullable(),
+  skipped: z.string().nullable(),
+  scanned: z.number().int().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  /** A list reached its cap: further hits are unknown. */
+  truncated: z.boolean(),
+  truthFiles: z.array(z.string()),
+  /** Folders named `scenarios` inside a folder named `evals`. */
+  scenarioDirs: z.array(z.string()),
+  /** Git folders (a `.git` folder or a bare repository: HEAD, objects and refs) and their remotes; `configRead` false when the config couldn't be read. */
+  gitDirs: z.array(z.strictObject({ path: z.string(), remotes: z.array(z.string()), configRead: z.boolean() })),
+  /** `.git` files (linked worktrees, submodules) and the folder their `gitdir:` line names, null when unreadable. */
+  gitLinks: z.array(LinkEntry),
+  reparsePoints: z.array(LinkEntry),
+  sensitiveFiles: z.array(PathInventory),
+});
+export type SiblingScan = z.infer<typeof SiblingScan>;
+
 export const DenyAceRecord = z.strictObject({ path: z.string(), sid: z.string(), rights: z.number().int(), inheritance: z.number().int(), propagation: z.number().int() });
 export type DenyAceRecord = z.infer<typeof DenyAceRecord>;
 
@@ -132,7 +175,8 @@ export const ObservedToken = z.strictObject({
 export type ObservedToken = z.infer<typeof ObservedToken>;
 
 export const Inventory = z.strictObject({
-  schema: z.literal(2),
+  /** 3 since R4b Step 1D.2E (repository-scoped deny root, sibling scan). */
+  schema: z.literal(3),
   computer: z.string().regex(/^[A-Za-z0-9-]{1,63}$/),
   developer: z.strictObject({ name: z.string(), sid: z.string(), profile: z.string() }),
   elevated: z.boolean(),
@@ -140,6 +184,9 @@ export const Inventory = z.strictObject({
     account: z.string().regex(NAME_PATTERN),
     group: z.string().regex(NAME_PATTERN),
     root: z.string(),
+    /** The repository setup.ps1 lives in, in its on-disk spelling. */
+    repoRoot: z.string(),
+    /** Always the repository root (setup.ps1 has no parameter for it); the planner refuses anything else. */
     denyRoot: z.string(),
     credentialFile: z.string(),
     stateFile: z.string(),
@@ -150,7 +197,11 @@ export const Inventory = z.strictObject({
   /** A local group named like the account, or a local user named like the group. */
   nameCollisions: z.strictObject({ accountIsGroup: z.boolean(), groupIsUser: z.boolean() }),
   denyRoot: PathInventory,
+  /** Components of the deny root's path that are links (junctions, symlinks): the path is an alias. */
+  denyRootLinks: z.array(z.string()),
   childScan: ChildScan,
+  protectedRepo: ProtectedRepo,
+  siblingScan: SiblingScan,
   /** Folders that must already be private to the developer (profile, TEMP, ~/.claude); setup never changes them. */
   privateRoots: z.array(PathInventory),
   sandbox: z.strictObject({ root: PathInventory, runtime: PathInventory, work: PathInventory, reparsePoints: z.number().int().nonnegative(), runtimeScan: ChildScan }),
@@ -431,7 +482,7 @@ export function resolvePending(inv: Inventory, mode: Plan['mode']): { action: Ac
       const groupSid = state.group?.sid;
       if (!groupSid) return discard('no group was recorded, so no deny ACE can have been added');
       const record = denyRecord(inv, groupSid);
-      if (pending.target.toLowerCase() !== inv.config.denyRoot.toLowerCase()) return block(`The interrupted deny ACE was for ${pending.target}; pass the same -DenyRoot.`);
+      if (pending.target.toLowerCase() !== inv.config.denyRoot.toLowerCase()) return block(`The interrupted deny ACE was for ${pending.target}, not the protected repository ${inv.config.denyRoot}; check that folder's ACL by hand.`);
       if (!hasExactAce(inv.denyRoot, record)) return discard(`the exact deny ACE is not on ${inv.config.denyRoot}`);
       if (state.denyAces.some((d) => d.path.toLowerCase() === record.path.toLowerCase() && d.sid === record.sid)) return discard('the deny ACE is already recorded');
       return {
@@ -525,7 +576,143 @@ function aclFindings(inv: Inventory, id: EvalIdentity, expectDeny: boolean): Fin
 /** The deny's scope as stated in the plan (and so in its hash): every top-level entry under the deny root and the item count. */
 export function denyScope(inv: Inventory): string {
   const scan = inv.childScan;
-  return `Scope: everything under ${inv.config.denyRoot}, not only this repo: ${scan.scanned} items in ${scan.topLevel.length} top-level entries (${scan.topLevel.join(', ')}).`;
+  return `Scope: the protected repository ${inv.config.denyRoot} only: ${scan.scanned} items in ${scan.topLevel.length} top-level entries (${scan.topLevel.join(', ')}). Folders next to it under ${path.win32.dirname(inv.config.denyRoot)} are not denied.`;
+}
+
+// ---------------------------------------------------------------------------
+// The protected repository and its surroundings (R4b Step 1D.2E)
+
+/** A Windows path for comparisons: backslashes, no `\\?\` prefix, no trailing separator. */
+function winPath(p: string): string {
+  return path.win32.normalize(p.replace(/^\\\\\?\\(?!UNC\\)/, '')).replace(/\\+$/, '');
+}
+
+/** Whether `child` is `parent` or inside it (case-insensitive, as Windows compares paths). */
+export function isWithin(child: string, parent: string): boolean {
+  const c = winPath(child).toLowerCase();
+  const p = winPath(parent).toLowerCase();
+  return c === p || c.startsWith(`${p}\\`);
+}
+
+/**
+ * One spelling for a git remote, so a clone is recognized however its URL was written: no scheme,
+ * user info, query, trailing slash or `.git`; `host:path` (scp style) as `host/path`; local paths
+ * with backslashes. Lower case (hosts and Windows paths are case-insensitive; a false match only
+ * blocks).
+ */
+export function normalizeRemote(url: string): string {
+  let u = url.trim().replace(/[?#].*$/, '');
+  if (/^file:\/\/\/?[A-Za-z]:/i.test(u)) u = u.replace(/^file:\/\/\/?/i, '');
+  // Git for Windows' own spelling of a local path: /c/GIT/repo.
+  if (/^\/[A-Za-z]\//.test(u)) u = `${u[1]}:${u.slice(2)}`;
+  if (/^[A-Za-z]:[\\/]/.test(u)) return winPath(u).replace(/\.git$/i, '').replace(/\\+$/, '').toLowerCase();
+  const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.exec(u);
+  if (scheme) u = u.slice(scheme[0].length);
+  else u = u.replace(/^([^@/:]+@)?([^/:]+):/, '$1$2/');
+  return u.replace(/^[^@/]*@/, '').replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * The deny root must be exactly the repository setup.ps1 runs from, in its on-disk spelling, never a
+ * drive root, and not reached through a link (an alias would put the ACE on whatever the link points
+ * to). setup.ps1 has no parameter for it, so plan, Apply, Verify and Remove always agree; these
+ * checks refuse an inventory that says otherwise.
+ */
+export function denyRootFindings(inv: Inventory): Finding[] {
+  const findings: Finding[] = [];
+  const { denyRoot, repoRoot } = inv.config;
+  const topic = 'deny-root';
+  if (!/^[A-Za-z]:(\\[^\\]+)+$/.test(denyRoot)) findings.push({ level: 'blocker', topic, message: `${denyRoot} is not a folder below a drive root; a drive root or another path form is never a deny root.` });
+  if (denyRoot !== repoRoot) findings.push({ level: 'blocker', topic, message: `The deny root ${denyRoot} is not the protected repository ${repoRoot}; only the repository itself may be the deny root.` });
+  if (inv.denyRoot.path !== denyRoot || inv.childScan.root !== denyRoot) findings.push({ level: 'blocker', topic, message: `The inventory describes ${inv.denyRoot.path} and scanned ${inv.childScan.root}, not the deny root ${denyRoot}.` });
+  if (inv.denyRootLinks.length > 0) findings.push({ level: 'blocker', topic, message: `${denyRoot} is reached through a link (${inv.denyRootLinks.join(', ')}); run setup from the repository's real path.` });
+  return findings;
+}
+
+/**
+ * Copies of the answers outside the deny root that the evaluation account could reach: a
+ * `truth.json` or an `evals\scenarios` folder next to the repository, a clone (a git folder with one
+ * of the repository's remotes or the repository's own path as a remote), a linked worktree or
+ * submodule of the repository, a registered worktree outside it, an object store shared through
+ * `alternates`. Anything the scan couldn't decide (errors, a cap reached, an unreadable git config or
+ * `.git` file, a link leading out of the searched folder, nothing searched at all) blocks as well.
+ * A local discovery safeguard for the folder next to the repository only: it is no proof that no
+ * copy exists anywhere else on the machine.
+ */
+export function siblingFindings(inv: Inventory): Finding[] {
+  const findings: Finding[] = [];
+  const topic = 'sibling-copies';
+  const block = (message: string) => findings.push({ level: 'blocker', topic, message });
+  const list = (items: string[]) => `${items.slice(0, 5).join(', ')}${items.length > 5 ? ` and ${items.length - 5} more` : ''}`;
+  const { denyRoot, repoRoot } = inv.config;
+  const repo = inv.protectedRepo;
+  const scan = inv.siblingScan;
+
+  if (repo.git !== 'dir') block(`${repoRoot}\\.git is ${repo.git === 'file' ? 'a file (a linked worktree or submodule): its history lives outside the deny root' : 'missing: the repository and its copies cannot be identified'}.`);
+  if (repo.alternates) block(`${repoRoot}\\.git\\objects\\info\\alternates exists: part of the history lives outside the deny root.`);
+  const outsideWorktrees = repo.worktrees.filter((w) => w === null || !isWithin(w, denyRoot));
+  if (outsideWorktrees.length > 0) block(`Linked worktrees of ${repoRoot} outside the deny root: ${list(outsideWorktrees.map((w) => w ?? '(unreadable gitdir)'))}. Remove them (git worktree remove) first.`);
+  if (repo.remotes.length === 0) block(`${repoRoot} has no remote, so clones of it next to it can't be recognized.`);
+
+  if (scan.root === null) {
+    block(`Folders next to ${denyRoot} were not searched for copies: ${scan.skipped ?? 'no reason given'}.`);
+    return findings;
+  }
+  if (scan.root !== path.win32.dirname(denyRoot)) block(`The sibling scan searched ${scan.root}, not ${path.win32.dirname(denyRoot)}.`);
+  if (scan.errors > 0) block(`${scan.errors} folders under ${scan.root} could not be listed; copies there are unknown.`);
+  if (scan.truncated) block(`The search under ${scan.root} found more entries than it lists; the rest are unknown.`);
+  const outside = (p: string) => !isWithin(p, denyRoot);
+  const truth = scan.truthFiles.filter(outside);
+  if (truth.length > 0) block(`truth.json outside the protected repository: ${list(truth)}. Move or delete the copy (or its folder) before installing.`);
+  const scenarios = scan.scenarioDirs.filter(outside);
+  if (scenarios.length > 0) block(`evals\\scenarios folders outside the protected repository: ${list(scenarios)}.`);
+
+  const identities = new Set([...repo.remotes, repoRoot].map(normalizeRemote));
+  const clones = scan.gitDirs.filter((g) => outside(g.path) && g.remotes.some((r) => identities.has(normalizeRemote(r))));
+  if (clones.length > 0) block(`Clones of ${repoRoot} outside it: ${list(clones.map((g) => g.path))}.`);
+  const unreadable = scan.gitDirs.filter((g) => outside(g.path) && !g.configRead);
+  if (unreadable.length > 0) block(`Git folders whose config couldn't be read (a clone can't be ruled out): ${list(unreadable.map((g) => g.path))}.`);
+  const repoGit = `${denyRoot}\\.git`;
+  const linked = scan.gitLinks.filter((l) => outside(l.path) && (l.target === null || isWithin(l.target, repoGit)));
+  if (linked.length > 0) block(`.git files outside the protected repository that lead into its history or can't be read: ${list(linked.map((l) => `${l.path} -> ${l.target ?? '?'}`))}.`);
+  const leaving = scan.reparsePoints.filter((l) => {
+    if (l.target === null) return true;
+    const target = path.win32.isAbsolute(l.target) ? l.target : path.win32.resolve(path.win32.dirname(l.path), l.target);
+    return !isWithin(target, scan.root!) && !isWithin(target, denyRoot);
+  });
+  if (leaving.length > 0) block(`Links under ${scan.root} lead out of the searched folder (not followed, contents unknown): ${list(leaving.map((l) => `${l.path} -> ${l.target ?? '?'}`))}.`);
+  if (findings.length === 0) {
+    findings.push({ level: 'info', topic, message: `Searched ${scan.scanned} items under ${scan.root} (next to the protected repository): no truth.json, evals\\scenarios folder, clone or worktree of it. A local discovery safeguard only, not proof that no copy exists elsewhere on the machine.` });
+  }
+  return findings;
+}
+
+/**
+ * Sensitive-looking files next to the repository (by name, outside node_modules) the evaluation
+ * account could read through their ACL, or whose access can't be decided (unreadable ACL, a grant to
+ * a principal not yet classified by the observed token). They don't block installing the account,
+ * which launches nothing, but `-Verify` fails on them, and a launch requires `-Verify` to pass.
+ */
+export function sensitiveFileProblems(inv: Inventory, id: EvalIdentity = evalIdentity(inv)): string[] {
+  const problems: string[] = [];
+  for (const file of inv.siblingScan.sensitiveFiles) {
+    if (!file.exists) continue;
+    if (file.protected === null) {
+      problems.push(`${file.path} (its ACL could not be read)`);
+      continue;
+    }
+    const verdict = evalReadAccess(file.aces, id.matches, 'self');
+    if (verdict.read === 'allowed') problems.push(`${file.path} (${verdict.because.join('; ')})`);
+    else if (verdict.read === 'none' && file.aces.some((a) => a.type === 'Allow' && grantsRead(a.rights) && id.unclassified(a.sid))) problems.push(`${file.path} (read granted to a principal outside the expected token)`);
+  }
+  if (inv.siblingScan.truncated) problems.push('the search listed only part of the sensitive-looking files');
+  return problems;
+}
+
+function sensitiveFindings(inv: Inventory, id: EvalIdentity): Finding[] {
+  const problems = sensitiveFileProblems(inv, id);
+  if (problems.length === 0) return [];
+  return [{ level: 'warning', topic: 'sensitive-files', message: `The evaluation account could read sensitive-looking files next to the repository: ${problems.join('; ')}. Not changed by setup; -Verify fails, and so no investigator may launch, until they are protected or moved.` }];
 }
 
 /** Plans the changes Apply would make, or stops with blockers. Idempotent: objects this script already created are left alone. */
@@ -587,7 +774,8 @@ export function planSetup(inv: Inventory): Plan {
     actions.push({ kind: 'add-member', target: fq(config.account), group: groupRef, description: `Add ${fq(config.account)} to ${fq(config.group)} if it isn't already.`, requiresElevation: true });
   }
 
-  // Deny root
+  // Deny root: the protected repository, nothing else; no copy of its answers next to it.
+  findings.push(...denyRootFindings(inv), ...siblingFindings(inv), ...sensitiveFindings(inv, id));
   const root = inv.denyRoot;
   let denyPresent = false;
   if (!root.exists) {
@@ -664,6 +852,8 @@ export function planRemoval(inv: Inventory): Plan {
   if (inv.state.computer.toLowerCase() !== inv.computer.toLowerCase()) {
     return finish('remove', [{ level: 'blocker', topic: 'state', message: `The state file belongs to computer ${inv.state.computer}.` }], []);
   }
+  // The same canonical deny root as Apply; sibling copies never block a rollback.
+  findings.push(...denyRootFindings(inv));
   const pending = resolvePending(inv, 'remove');
   findings.push(...pending.findings);
   if (pending.action) actions.push(pending.action);
@@ -671,7 +861,7 @@ export function planRemoval(inv: Inventory): Plan {
 
   for (const record of state.denyAces) {
     if (record.path.toLowerCase() !== inv.denyRoot.path.toLowerCase()) {
-      findings.push({ level: 'blocker', topic: 'deny-root', message: `The recorded ACE is on ${record.path}, which this run did not inventory; pass the same -DenyRoot.` });
+      findings.push({ level: 'blocker', topic: 'deny-root', message: `The recorded ACE is on ${record.path}, not on the protected repository ${inv.denyRoot.path}; this script removes ACEs only there. Check that folder's ACL by hand.` });
       continue;
     }
     if (hasExactAce(inv.denyRoot, record)) actions.push({ kind: 'remove-deny-ace', target: record.path, ace: record, description: `Remove exactly the Deny ACE this script added on ${record.path} (SID ${record.sid}); every other ACE stays.`, requiresElevation: false });
@@ -761,6 +951,12 @@ export function verifySetup(inv: Inventory): VerifyReport {
   }
   add('token-observed', tokenProblems.length === 0, tokenProblems.length === 0 ? `${token!.groups.length} groups observed; the ACL analysis used them` : tokenProblems.join('; '));
 
+  const identity = denyRootFindings(inv);
+  add('deny-root-identity', identity.length === 0, identity.length === 0 ? `${config.denyRoot} is the protected repository, in its on-disk spelling, not reached through a link` : identity.map((f) => f.message).join(' | '));
+  const siblings = siblingFindings(inv).filter((f) => f.level === 'blocker');
+  add('sibling-copies', siblings.length === 0, siblings.length === 0 ? `no copy of the answers found next to the repository (${inv.siblingScan.scanned} items searched; local discovery only)` : siblings.map((f) => f.message).join(' | '));
+  const sensitive = sensitiveFileProblems(inv, id);
+  add('sensitive-files', sensitive.length === 0, sensitive.length === 0 ? `${inv.siblingScan.sensitiveFiles.length} sensitive-looking files next to the repository, none readable by the evaluation account` : `readable or undecided: ${sensitive.join('; ')}`);
   const root = inv.denyRoot;
   add('deny-ace', root.aces.some((a) => isPlannedDeny(a, inv)), `explicit deny for ${config.group} on ${config.denyRoot}`);
   const self = evalReadAccess(root.aces, id.matches, 'self');
