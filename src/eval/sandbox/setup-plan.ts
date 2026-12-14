@@ -121,6 +121,39 @@ export type SiblingScan = z.infer<typeof SiblingScan>;
 
 export const DenyAceRecord = z.strictObject({ path: z.string(), sid: z.string(), rights: z.number().int(), inheritance: z.number().int(), propagation: z.number().int() });
 export type DenyAceRecord = z.infer<typeof DenyAceRecord>;
+/** A targeted deny on one protected file (Step 1D.2F): no inheritance, bound to the file's identity (volume serial and file index). */
+export const FileDenyRecord = z.strictObject({ ...DenyAceRecord.shape, fileId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{16}$/) });
+export type FileDenyRecord = z.infer<typeof FileDenyRecord>;
+
+/**
+ * One file the developer listed for targeted protection, as setup.ps1 found it. Metadata only: the
+ * file is opened for its attributes (identity, link count) and its security descriptor, never for
+ * its contents.
+ */
+export const ProtectedFile = z.strictObject({
+  /** As listed. */
+  path: z.string(),
+  /** The on-disk spelling (long names, their casing); null when it couldn't be resolved. */
+  canonical: z.string().nullable(),
+  exists: z.boolean(),
+  isFile: z.boolean(),
+  /** The file itself is a link (symlink or other reparse point). */
+  reparse: z.boolean(),
+  /** Components of its folder's path that are links (junctions, symlinks). */
+  linkComponents: z.array(z.string()),
+  /** Volume serial and file index (`xxxxxxxx-xxxxxxxxxxxxxxxx`); null when unreadable. */
+  fileId: z.string().nullable(),
+  /** Hard links (names) of the file; null when unreadable. */
+  links: z.number().int().nonnegative().nullable(),
+  /** Its ACL; `protected: null` with `exists: true` when the security descriptor couldn't be read. */
+  acl: PathInventory,
+});
+export type ProtectedFile = z.infer<typeof ProtectedFile>;
+
+/** The developer's private list (fixed name in %LOCALAPPDATA%\test-detective, never in the repository). */
+export const ProtectedFilesList = z.strictObject({ schema: z.literal(1), files: z.array(z.string()).min(1) });
+/** At most this many files; a longer list is refused (targeted protection, not a blanket change). */
+export const MAX_PROTECTED_FILES = 20;
 
 /** A principal this script created. `nonce` is part of its description (markerFor), chosen and journaled before creation. */
 export const PrincipalRecord = z.strictObject({ name: z.string(), sid: z.string(), nonce: z.string().regex(/^[0-9a-f]{6}$/) });
@@ -131,8 +164,10 @@ export const ACTION_KINDS = [
   'create-user',
   'add-member',
   'add-deny-ace',
+  'add-file-deny',
   'create-folder',
   'remove-deny-ace',
+  'remove-file-deny',
   'remove-folder',
   'remove-profile',
   'remove-user',
@@ -159,6 +194,8 @@ export const SetupState = z.strictObject({
   account: PrincipalRecord.nullable(),
   group: PrincipalRecord.nullable(),
   denyAces: z.array(DenyAceRecord),
+  /** Added in Step 1D.2F; a journal written before it has none. */
+  fileDenies: z.array(FileDenyRecord).default([]),
   folders: z.array(z.string()),
   credentialFile: z.string().nullable(),
   pending: PendingOperation.nullable(),
@@ -202,6 +239,8 @@ export const Inventory = z.strictObject({
   childScan: ChildScan,
   protectedRepo: ProtectedRepo,
   siblingScan: SiblingScan,
+  /** Targeted protection (Step 1D.2F): the private list as raw text (null when absent) and every listed or journaled file. */
+  protectedFiles: z.strictObject({ listFile: z.string(), listJson: z.string().nullable(), files: z.array(ProtectedFile) }),
   /** Folders that must already be private to the developer (profile, TEMP, ~/.claude); setup never changes them. */
   privateRoots: z.array(PathInventory),
   sandbox: z.strictObject({ root: PathInventory, runtime: PathInventory, work: PathInventory, reparsePoints: z.number().int().nonnegative(), runtimeScan: ChildScan }),
@@ -316,9 +355,9 @@ const appliesToDescendants = (ace: Ace) => (ace.inheritance & (INHERIT.CONTAINER
  * inherited copy, only which rule decides first. An approximation of the access check for planning
  * and verification; the enforcement check (check.ts, as the account) is what proves the result.
  */
-export function evalReadAccess(aces: Ace[], isEval: (ace: Ace) => boolean, scope: 'self' | 'descendants'): AccessVerdict {
+export function evalReadAccess(aces: Ace[], isEval: (ace: Ace) => boolean, scope: 'self' | 'descendants', grants: (rights: number) => boolean = grantsRead): AccessVerdict {
   const applies = scope === 'self' ? appliesToSelf : appliesToDescendants;
-  const relevant = aces.filter((a) => applies(a) && isEval(a) && grantsRead(a.rights));
+  const relevant = aces.filter((a) => applies(a) && isEval(a) && grants(a.rights));
   const first = relevant[0];
   if (!first) return { read: 'none', because: ['no access rule grants read to the evaluation account or a group it belongs to'] };
   const describe = (a: Ace) => `${a.identity}: ${a.type} ${rightsName(a.rights)}${a.inherited ? ' (inherited)' : ' (explicit)'}`;
@@ -394,13 +433,15 @@ export type Action = {
   group?: string;
   /** remove-*, resolve-pending: the SID recorded at (or observed after) creation, which must still match. */
   sid?: string;
-  ace?: DenyAceRecord;
+  ace?: DenyAceRecord | FileDenyRecord;
+  /** add-file-deny: the file identity reviewed in the plan (and so in its hash); setup.ps1 refuses a file whose identity changed. */
+  fileId?: string;
   /** resolve-pending: what happens to the interrupted operation. */
   resolution?: 'adopt' | 'discard';
   pendingKind?: ActionKind;
   nonce?: string;
   /** forget-record: which record of an object that no longer exists is cleared. */
-  record?: 'account' | 'group' | 'deny-ace' | 'folder' | 'credential';
+  record?: 'account' | 'group' | 'deny-ace' | 'file-deny' | 'folder' | 'credential';
 };
 
 export type Finding = { level: 'info' | 'warning' | 'blocker'; topic: string; message: string };
@@ -489,6 +530,20 @@ export function resolvePending(inv: Inventory, mode: Plan['mode']): { action: Ac
         action: { ...base, resolution: 'adopt', ace: record, description: `Record the deny ACE for SID ${groupSid} on ${record.path}, added by the interrupted run (its propagation is checked by the scan).` },
         findings,
         state: { ...next, denyAces: [...next.denyAces, record] },
+      };
+    }
+    case 'add-file-deny': {
+      const groupSid = state.group?.sid;
+      if (!groupSid) return discard('no group was recorded, so no deny ACE can have been added');
+      const f = fileOf(inv, pending.target);
+      if (!f || !f.exists || f.fileId === null || f.acl.protected === null || f.reparse) return block(`The interrupted file deny was for ${pending.target}, which this run could not inventory as a plain file; check that file's ACL by hand.`);
+      if (!f.acl.aces.some((a) => fileDenyMatches(a, groupSid))) return discard(`the exact deny ACE is not on ${pending.target}`);
+      if (state.fileDenies.some((r) => r.path === pending.target)) return discard('the file deny is already recorded');
+      const record: FileDenyRecord = { path: pending.target, sid: groupSid, rights: RIGHTS.FULL_CONTROL, inheritance: 0, propagation: 0, fileId: f.fileId };
+      return {
+        action: { ...base, resolution: 'adopt', ace: record, description: `Record the deny ACE for SID ${groupSid} on the file ${pending.target} (file identity ${f.fileId}), added by the interrupted run.` },
+        findings,
+        state: { ...next, fileDenies: [...next.fileDenies, record] },
       };
     }
     case 'create-folder': {
@@ -715,6 +770,149 @@ function sensitiveFindings(inv: Inventory, id: EvalIdentity): Finding[] {
   return [{ level: 'warning', topic: 'sensitive-files', message: `The evaluation account could read sensitive-looking files next to the repository: ${problems.join('; ')}. Not changed by setup; -Verify fails, and so no investigator may launch, until they are protected or moved.` }];
 }
 
+// ---------------------------------------------------------------------------
+// Targeted protection of listed files (R4b Step 1D.2F)
+
+/** The exact ACE setup adds to a protected file: the group, FullControl, deny, on the file only. */
+const fileDenyMatches = (a: Ace, sid: string) => a.type === 'Deny' && !a.inherited && a.sid === sid && a.rights === RIGHTS.FULL_CONTROL && a.inheritance === 0 && a.propagation === 0;
+const isGroupAce = (inv: Inventory, a: Ace) => (inv.group.sid !== null && a.sid === inv.group.sid) || a.identity.toLowerCase() === `${inv.computer}\\${inv.config.group}`.toLowerCase();
+const fileOf = (inv: Inventory, listed: string) => inv.protectedFiles.files.find((f) => f.path === listed);
+
+/** The listed paths, or why the private list can't be used. Every problem fails closed. */
+export function protectedFileList(inv: Inventory): { files: string[]; problem: string | null } {
+  const { listFile, listJson } = inv.protectedFiles;
+  if (listJson === null) return { files: [], problem: `${listFile} does not exist: the files approved for targeted protection are not listed` };
+  let parsed: ReturnType<typeof ProtectedFilesList.safeParse>;
+  try {
+    parsed = ProtectedFilesList.safeParse(JSON.parse(listJson.replace(/^\uFEFF/, '')));
+  } catch {
+    return { files: [], problem: `${listFile} is not valid JSON` };
+  }
+  if (!parsed.success) return { files: [], problem: `${listFile} is not a valid list ({"schema": 1, "files": ["C:\\\\…", …]})` };
+  const files = parsed.data.files;
+  if (files.length > MAX_PROTECTED_FILES) return { files: [], problem: `${listFile} lists ${files.length} files, more than ${MAX_PROTECTED_FILES}: targeted protection, not a blanket change` };
+  const seen = new Set<string>();
+  for (const f of files) {
+    if (seen.has(f.toLowerCase())) return { files: [], problem: `${listFile} lists ${f} twice` };
+    seen.add(f.toLowerCase());
+  }
+  return { files, problem: null };
+}
+
+/**
+ * Why a listed file can't be protected exactly as reviewed: missing, not a plain file, a link or
+ * reached through one, listed under another spelling than its own (an alias), more than one name
+ * (hard links), an unreadable identity or ACL, owned by or explicitly granted to the evaluation
+ * account, or inside the repository or the sandbox root (protected otherwise).
+ */
+export function fileProblems(inv: Inventory, f: ProtectedFile | undefined, id: EvalIdentity): string[] {
+  if (!f) return ['it was not inventoried'];
+  if (!/^[A-Za-z]:(\\[^\\]+)+$/.test(f.path)) return ['it is not an absolute drive path'];
+  if (isWithin(f.path, inv.config.denyRoot) || isWithin(f.path, inv.config.root)) return ['it is inside the protected repository or the sandbox root, which are protected otherwise'];
+  if (!f.exists) return ['it does not exist'];
+  const problems: string[] = [];
+  if (!f.isFile) problems.push('it is not a file');
+  if (f.reparse) problems.push('it is a link (symlink or other reparse point)');
+  if (f.linkComponents.length > 0) problems.push(`its path goes through a link (${f.linkComponents.join(', ')})`);
+  if (f.canonical !== f.path) problems.push(f.canonical === null ? 'its on-disk spelling could not be resolved' : `it is listed under another spelling than its own (${f.canonical}); list exactly that path`);
+  if (f.fileId === null || f.links === null) problems.push('its file identity could not be read');
+  else if (f.links !== 1) problems.push(`it has ${f.links} names (hard links)`);
+  if (f.acl.protected === null) problems.push('its ACL could not be read');
+  else {
+    if (f.acl.ownerSid !== null && id.matchesSid(f.acl.ownerSid)) problems.push(`it is owned by ${f.acl.ownerSid}, an identity of the evaluation account`);
+    const allows = f.acl.aces.filter((a) => !a.inherited && a.type === 'Allow' && id.matches(a));
+    if (allows.length > 0) problems.push(`it has an explicit allow for the evaluation account (${allows.map((a) => a.identity).join(', ')})`);
+  }
+  return problems;
+}
+
+/** One add-file-deny per listed file, or blockers. Fails closed: one file that can't be protected blocks the whole plan. */
+function planFileDenies(inv: Inventory, id: EvalIdentity, state: SetupState | null, groupRef: string): { findings: Finding[]; actions: Action[] } {
+  const findings: Finding[] = [];
+  const actions: Action[] = [];
+  const topic = 'protected-files';
+  const block = (message: string) => findings.push({ level: 'blocker', topic, message });
+  const group = `${inv.computer}\\${inv.config.group}`;
+  const list = protectedFileList(inv);
+  if (list.problem) {
+    block(`${list.problem}. Targeted protection fails closed: nothing is planned until every listed file can be protected.`);
+    return { findings, actions };
+  }
+  const groupSid = inv.group.sid;
+  for (const listed of list.files) {
+    const f = fileOf(inv, listed);
+    const problems = fileProblems(inv, f, id);
+    if (problems.length > 0) {
+      block(`Cannot protect ${listed}: ${problems.join('; ')}.`);
+      continue;
+    }
+    const file = f!;
+    const recorded = state?.fileDenies.find((r) => r.path === listed);
+    const groupAces = file.acl.aces.filter((a) => !a.inherited && isGroupAce(inv, a));
+    if (groupAces.some((a) => groupSid === null || !fileDenyMatches(a, groupSid))) {
+      block(`${listed} already has another explicit ACE for ${group}; not changing it.`);
+      continue;
+    }
+    const exact = groupAces.length > 0;
+    if (recorded && recorded.fileId !== file.fileId) {
+      block(`${listed} was replaced after it was protected (file identity ${recorded.fileId}, now ${file.fileId}); run -Remove to clear the record, then apply again.`);
+      continue;
+    }
+    if (exact) {
+      if (recorded) findings.push({ level: 'info', topic, message: `${listed} is protected: the exact deny ACE is there and the file identity is unchanged.` });
+      else block(`${listed} carries a deny ACE for ${group} that this script did not record; check it by hand.`);
+      continue;
+    }
+    if (recorded) {
+      block(`${listed} is recorded as protected but its deny ACE is gone; run -Remove to clear the record, then apply again.`);
+      continue;
+    }
+    const planned: Ace = { identity: group, sid: groupSid ?? `unresolved:${inv.config.group}`, type: 'Deny', rights: RIGHTS.FULL_CONTROL, inherited: false, inheritance: 0, propagation: 0 };
+    const after = [planned, ...file.acl.aces];
+    if (evalReadAccess(after, id.matches, 'self').read !== 'denied' || evalReadAccess(after, id.matches, 'self', grantsWrite).read !== 'denied') {
+      block(`The planned deny would not block reading and writing ${listed}; refusing.`);
+      continue;
+    }
+    actions.push({
+      kind: 'add-file-deny',
+      target: listed,
+      group: groupRef,
+      fileId: file.fileId!,
+      description: `Add one explicit Deny FullControl ACE for ${group} to the file ${listed} only (no inheritance; file identity ${file.fileId}). The file's contents are never opened; every existing ACE stays.`,
+      requiresElevation: false,
+    });
+  }
+  for (const r of state?.fileDenies ?? []) {
+    if (!list.files.includes(r.path)) block(`${r.path} is recorded as protected but is no longer listed; run -Remove first.`);
+  }
+  return { findings, actions };
+}
+
+/** Why `-Verify` can't confirm the targeted protection: every listed file must carry the recorded deny, on the same file, effective for read and write. */
+export function fileDenyProblems(inv: Inventory, id: EvalIdentity = evalIdentity(inv)): string[] {
+  const list = protectedFileList(inv);
+  if (list.problem) return [list.problem];
+  const problems: string[] = [];
+  for (const listed of list.files) {
+    const f = fileOf(inv, listed);
+    const fp = fileProblems(inv, f, id);
+    if (fp.length > 0) {
+      problems.push(`${listed}: ${fp.join('; ')}`);
+      continue;
+    }
+    const record = inv.state?.fileDenies.find((r) => r.path === listed);
+    if (!record) problems.push(`${listed}: not recorded as protected by this script`);
+    else if (record.fileId !== f!.fileId) problems.push(`${listed}: replaced after it was protected (file identity changed); the deny went with the old file`);
+    else if (!f!.acl.aces.some((a) => fileDenyMatches(a, record.sid))) problems.push(`${listed}: the deny ACE is missing`);
+    else {
+      const read = evalReadAccess(f!.acl.aces, id.matches, 'self');
+      const write = evalReadAccess(f!.acl.aces, id.matches, 'self', grantsWrite);
+      if (read.read !== 'denied' || write.read !== 'denied') problems.push(`${listed}: the deny is not effective (${(read.read !== 'denied' ? read : write).because.join('; ')})`);
+    }
+  }
+  return problems;
+}
+
 /** Plans the changes Apply would make, or stops with blockers. Idempotent: objects this script already created are left alone. */
 export function planSetup(inv: Inventory): Plan {
   const findings: Finding[] = [];
@@ -813,8 +1011,13 @@ export function planSetup(inv: Inventory): Plan {
     }
   }
 
+  // Targeted protection of the listed files (Step 1D.2F)
+  const targeted = planFileDenies(inv, id, state, groupRef);
+  findings.push(...targeted.findings);
+  actions.push(...targeted.actions);
+
   // Sandbox folders
-  const purposes = ['the sandbox root', 'the runtime copy (the group may read and execute)', 'evaluation workspaces (granted per run later; no group access by default)'];
+  const purposes =['the sandbox root', 'the runtime copy (the group may read and execute)', 'evaluation workspaces (granted per run later; no group access by default)'];
   sandboxFolders(inv).forEach(([folder, grantGroupRead], i) => {
     if (folder.exists) {
       if (!state?.folders.some((f) => f.toLowerCase() === folder.path.toLowerCase())) {
@@ -866,6 +1069,32 @@ export function planRemoval(inv: Inventory): Plan {
     }
     if (hasExactAce(inv.denyRoot, record)) actions.push({ kind: 'remove-deny-ace', target: record.path, ace: record, description: `Remove exactly the Deny ACE this script added on ${record.path} (SID ${record.sid}); every other ACE stays.`, requiresElevation: false });
     else actions.push({ kind: 'forget-record', record: 'deny-ace', target: record.path, ace: record, description: `Clear the record of the deny ACE on ${record.path} (SID ${record.sid}), which is already gone.`, requiresElevation: false });
+  }
+
+  // Targeted file denies: removed only while the same file (by identity) carries exactly the recorded ACE.
+  for (const record of state.fileDenies) {
+    const f = fileOf(inv, record.path);
+    const forget = (why: string) => actions.push({ kind: 'forget-record', record: 'file-deny', target: record.path, ace: record, description: `Clear the record of the deny ACE on the file ${record.path} (SID ${record.sid}): ${why}.`, requiresElevation: false });
+    if (!f) {
+      findings.push({ level: 'blocker', topic: 'protected-files', message: `${record.path} is recorded as protected but was not inventoried; check that file's ACL by hand.` });
+      continue;
+    }
+    if (!f.exists) {
+      forget('the file no longer exists');
+      continue;
+    }
+    if (f.reparse || f.linkComponents.length > 0 || f.canonical !== f.path || f.acl.protected === null) {
+      findings.push({ level: 'blocker', topic: 'protected-files', message: `${record.path} is now a link, reached through one, spelled differently or unreadable; check that file's ACL by hand.` });
+      continue;
+    }
+    const exact = f.acl.aces.some((a) => fileDenyMatches(a, record.sid));
+    if (f.fileId !== record.fileId) {
+      if (exact) findings.push({ level: 'blocker', topic: 'protected-files', message: `${record.path} was replaced (file identity ${record.fileId}, now ${f.fileId ?? 'unknown'}) and the new file carries the same deny ACE; this script did not add it there. Check it by hand.` });
+      else forget('the file was replaced, and the deny went with the old file');
+      continue;
+    }
+    if (exact) actions.push({ kind: 'remove-file-deny', target: record.path, ace: record, description: `Remove exactly the Deny ACE this script added to the file ${record.path} (SID ${record.sid}, file identity ${record.fileId}); every other ACE stays.`, requiresElevation: false });
+    else forget('the ACE is already gone');
   }
 
   const folderInv = sandboxFolders(inv).map(([f]) => f);
@@ -955,6 +1184,8 @@ export function verifySetup(inv: Inventory): VerifyReport {
   add('deny-root-identity', identity.length === 0, identity.length === 0 ? `${config.denyRoot} is the protected repository, in its on-disk spelling, not reached through a link` : identity.map((f) => f.message).join(' | '));
   const siblings = siblingFindings(inv).filter((f) => f.level === 'blocker');
   add('sibling-copies', siblings.length === 0, siblings.length === 0 ? `no copy of the answers found next to the repository (${inv.siblingScan.scanned} items searched; local discovery only)` : siblings.map((f) => f.message).join(' | '));
+  const targeted = fileDenyProblems(inv, id);
+  add('file-denies', targeted.length === 0, targeted.length === 0 ? `${protectedFileList(inv).files.length} listed files carry the recorded deny, on the same file, effective for read and write` : targeted.join(' | '));
   const sensitive = sensitiveFileProblems(inv, id);
   add('sensitive-files', sensitive.length === 0, sensitive.length === 0 ? `${inv.siblingScan.sensitiveFiles.length} sensitive-looking files next to the repository, none readable by the evaluation account` : `readable or undecided: ${sensitive.join('; ')}`);
   const root = inv.denyRoot;

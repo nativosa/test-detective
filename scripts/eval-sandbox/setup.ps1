@@ -8,8 +8,10 @@
   ACLs of the deny root (always the repository this script lives in, e.g. C:\GIT\test-detective;
   there is no parameter for it) and of every item below it, the folder next to the repository
   (searched for copies of the answers and for sensitive-looking files, names and ACLs only), the
-  developer's private folders, the sandbox folders and this script's own journal, and prints every
-  change -Apply would make, with the plan's SHA-256. The decisions are made by
+  developer's private folders, the sandbox folders, the files listed for targeted protection in
+  %LOCALAPPDATA%\test-detective\eval-protected-files.json (metadata and ACLs only, never their
+  contents) and this script's own journal, and prints every change -Apply would make, with the
+  plan's SHA-256. The decisions are made by
   src/eval/sandbox/setup-plan.ts (unit-tested), run through the minimal entry point setup-cli.ts;
   this script only collects facts and executes the planned actions through fixed functions.
 
@@ -66,24 +68,28 @@ function Stop-Setup([string]$Message, [int]$Code = 1) {
 # casing; an 8.3 alias resolves to the long name), the drive letter upper-case, a missing tail as given. The plan
 # and its hash then don't depend on how the path was typed. Nothing is followed or created; "." / ".." and
 # components Windows would trim (trailing dots or spaces) are refused.
-function Get-CanonicalPath([string]$Path) {
-  if ($Path -notmatch $DrivePath) { Stop-Setup "Not an absolute drive path: $Path" }
+function Resolve-OnDiskPath([string]$Path) {
+  if ($Path -notmatch $DrivePath) { throw "Not an absolute drive path: $Path" }
   $parts = $Path.Split('\')
   $current = $parts[0].ToUpperInvariant() + '\'
   $exists = $true
   for ($i = 1; $i -lt $parts.Count; $i++) {
     $part = $parts[$i]
-    if ($part -eq '.' -or $part -eq '..' -or $part -ne $part.TrimEnd(' ', '.')) { Stop-Setup "Path component '$part' in $Path is not allowed." }
+    if ($part -eq '.' -or $part -eq '..' -or $part -ne $part.TrimEnd(' ', '.')) { throw "Path component '$part' in $Path is not allowed." }
     if ($exists) {
       try { $found = @(([System.IO.DirectoryInfo]$current).GetFileSystemInfos($part)) }
-      catch { Stop-Setup "Cannot read the on-disk spelling of $current\$part ($($_.Exception.GetType().Name))." }
-      if ($found.Count -gt 1) { Stop-Setup "$current has more than one entry matching '$part'." }
+      catch { throw "Cannot read the on-disk spelling of $current\$part ($($_.Exception.GetType().Name))." }
+      if ($found.Count -gt 1) { throw "$current has more than one entry matching '$part'." }
       if ($found.Count -eq 1) { $part = $found[0].Name } else { $exists = $false }
     }
     $current = if ($i -eq 1) { $current + $part } else { "$current\$part" }
   }
-  if ($current -notmatch $DrivePath) { Stop-Setup "Not an absolute drive path: $current" }
+  if ($current -notmatch $DrivePath) { throw "Not an absolute drive path: $current" }
   $current
+}
+
+function Get-CanonicalPath([string]$Path) {
+  try { Resolve-OnDiskPath $Path } catch { Stop-Setup $_.Exception.Message }
 }
 
 # ---------------------------------------------------------------------------
@@ -106,9 +112,11 @@ $SecretDir = Join-Path $env:LOCALAPPDATA 'test-detective'
 $CredentialFile = Join-Path $SecretDir 'eval-account.xml'
 $StateFile = Join-Path $SecretDir 'eval-sandbox-state.json'
 $TokenFile = Join-Path $SecretDir 'eval-token.json'
+# The developer's private list of files for targeted protection (Step 1D.2F); never in the repository.
+$ProtectedListFile = Join-Path $SecretDir 'eval-protected-files.json'
 foreach ($p in $SandboxRoot, $SecretDir) { if ($p -notmatch $DrivePath) { Stop-Setup "Not an absolute drive path: $p" } }
 $SandboxRoot = Get-CanonicalPath $SandboxRoot
-foreach ($p in $SecretDir, $CredentialFile, $StateFile, "$StateFile.tmp", $TokenFile) {
+foreach ($p in $SecretDir, $CredentialFile, $StateFile, "$StateFile.tmp", $TokenFile, $ProtectedListFile) {
   $existing = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
   if ($existing -and ($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { Stop-Setup "$p is a link; refusing to read or write through it." }
 }
@@ -399,6 +407,81 @@ function Get-SiblingScan([string]$Protected, [int]$Cap = 200) {
   $result
 }
 
+# A file's identity (volume serial and file index) and its number of names (hard links). The handle
+# asks for FILE_READ_ATTRIBUTES only (no data access) and never follows a link: no content is read.
+$FileIdentitySource = @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class TdFileIdentity {
+  [StructLayout(LayoutKind.Sequential)]
+  struct Info { public uint Attributes, C1, C2, A1, A2, W1, W2, Serial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+  public static string[] Query(string path) {
+    // 0x80 FILE_READ_ATTRIBUTES; share read, write and delete; OPEN_EXISTING; OPEN_REPARSE_POINT | BACKUP_SEMANTICS.
+    using (SafeFileHandle h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x00200000 | 0x02000000, IntPtr.Zero)) {
+      if (h.IsInvalid) return null;
+      Info i;
+      if (!GetFileInformationByHandle(h, out i)) return null;
+      return new string[] { i.Serial.ToString("x8") + "-" + i.IndexHigh.ToString("x8") + i.IndexLow.ToString("x8"), i.Links.ToString() };
+    }
+  }
+}
+'@
+
+function Get-FileIdentity([string]$Path) {
+  if (-not ('TdFileIdentity' -as [type])) { Add-Type -TypeDefinition $FileIdentitySource }
+  $r = [TdFileIdentity]::Query($Path)
+  if ($null -eq $r) { return $null }
+  [ordered]@{ fileId = $r[0]; links = [int]$r[1] }
+}
+
+# Whether a file carries exactly the recorded explicit Deny ACE (no inheritance flags).
+function Test-FileDenyAce([string]$Path, $Record) {
+  $acl = (Get-Item -LiteralPath $Path -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+  foreach ($r in $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+    if ("$($r.AccessControlType)" -eq 'Deny' -and $r.IdentityReference.Value -eq $Record.sid -and (ConvertTo-Rights ([int]$r.FileSystemRights)) -eq [uint32]$Record.rights -and [int]$r.InheritanceFlags -eq 0 -and [int]$r.PropagationFlags -eq 0) { return $true }
+  }
+  $false
+}
+
+# One listed or journaled file for targeted protection: metadata only (existence, kind, links on its
+# path, on-disk spelling, identity, link count, security descriptor). Never its contents.
+function Get-ProtectedFileInventory([string]$Path) {
+  $entry = [ordered]@{ path = $Path; canonical = $null; exists = $false; isFile = $false; reparse = $false; linkComponents = @(); fileId = $null; links = $null; acl = [ordered]@{ path = $Path; exists = $false; owner = $null; ownerSid = $null; protected = $null; aces = @() } }
+  if ($Path -notmatch $DrivePath) { return $entry }
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item) { return $entry }
+  $entry.exists = $true
+  $entry.isFile = $item -is [System.IO.FileInfo]
+  $entry.reparse = [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+  try { $entry.canonical = Resolve-OnDiskPath $Path } catch { }
+  $entry.linkComponents = @(Get-LinkComponents (Split-Path -Parent $Path))
+  $id = Get-FileIdentity $Path
+  if ($id) { $entry.fileId = $id.fileId; $entry.links = $id.links }
+  try { $entry.acl = Get-PathInventory $Path } catch { $entry.acl = [ordered]@{ path = $Path; exists = $true; owner = $null; ownerSid = $null; protected = $null; aces = @() } }
+  $entry
+}
+
+# The private list (as raw text for the planner to validate) and every listed or journaled file.
+function Get-ProtectedFiles($Recorded) {
+  $listJson = $null
+  $paths = New-Object System.Collections.Generic.List[string]
+  if (Test-Path -LiteralPath $ProtectedListFile -PathType Leaf) {
+    $listJson = [System.IO.File]::ReadAllText($ProtectedListFile, [System.Text.Encoding]::UTF8)
+    try { foreach ($p in @((ConvertFrom-Json $listJson).files)) { if ($p -is [string] -and -not $paths.Contains($p)) { $paths.Add($p) } } } catch { }
+  }
+  if ($Recorded -and ($Recorded.PSObject.Properties.Name -contains 'fileDenies')) {
+    foreach ($r in @($Recorded.fileDenies)) { if ($r -and -not $paths.Contains([string]$r.path)) { $paths.Add([string]$r.path) } }
+  }
+  $files = New-Object System.Collections.Generic.List[object]
+  foreach ($p in $paths) { $files.Add((Get-ProtectedFileInventory $p)) }
+  [ordered]@{ listFile = $ProtectedListFile; listJson = $listJson; files = $files.ToArray() }
+}
+
 function Get-Inventory {
   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
   $elevated = (New-Object System.Security.Principal.WindowsPrincipal $me).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -437,6 +520,7 @@ function Get-Inventory {
     childScan            = Get-AclShapes $DenyRoot $trusted
     protectedRepo        = Get-ProtectedRepo $DenyRoot
     siblingScan          = Get-SiblingScan $DenyRoot
+    protectedFiles       = Get-ProtectedFiles $recorded
     privateRoots         = $private.ToArray()
     sandbox              = [ordered]@{
       root          = Get-PathInventory $SandboxRoot
@@ -578,6 +662,11 @@ function Resolve-Pending($Action, $State) {
       if (-not (Test-DenyAce $Action.ace) -or $Action.ace.sid -ne $State.group.sid) { throw 'The recorded deny ACE is not on the deny root.' }
       $State.denyAces += , ([ordered]@{ path = $DenyRoot; sid = $Action.ace.sid; rights = 0x1f01ff; inheritance = 3; propagation = 0 })
     }
+    'add-file-deny' {
+      $id = Get-FileIdentity $Action.target
+      if (-not $id -or $id.fileId -ne $Action.ace.fileId -or $Action.ace.sid -ne $State.group.sid -or -not (Test-FileDenyAce $Action.target $Action.ace)) { throw "The recorded deny ACE is not on $($Action.target) (same file)." }
+      $State.fileDenies += , ([ordered]@{ path = $Action.target; sid = $Action.ace.sid; rights = 0x1f01ff; inheritance = 0; propagation = 0; fileId = $id.fileId })
+    }
     'create-folder' {
       $allowed = @($SandboxRoot, (Join-Path $SandboxRoot 'runtime'), (Join-Path $SandboxRoot 'work'))
       if ($allowed -notcontains $Action.target -or -not (Test-FolderAcl $Action.target)) { throw "$($Action.target) does not have the planned protected ACL." }
@@ -621,6 +710,22 @@ function Invoke-SetupAction($Action, $State, [string]$Nonce) {
       $item.SetAccessControl($acl)
       $State.denyAces += , ([ordered]@{ path = $DenyRoot; sid = $sid.Value; rights = 0x1f01ff; inheritance = 3; propagation = 0 })
     }
+    'add-file-deny' {
+      # Only a file the reviewed list names, still the same file (identity in the plan hash), a plain
+      # file with one name; only its own DACL changes, by one ACE without inheritance flags.
+      if (@($inventory.protectedFiles.files | Where-Object { $_.path -ceq $Action.target }).Count -ne 1) { throw "Unexpected protected file $($Action.target)" }
+      $item = Get-Item -LiteralPath $Action.target -Force
+      if (-not ($item -is [System.IO.FileInfo]) -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "$($Action.target) is no longer a plain file." }
+      $id = Get-FileIdentity $Action.target
+      if (-not $id -or $id.fileId -ne $Action.fileId -or $id.links -ne 1) { throw "$($Action.target) changed since planning (file identity or hard links)." }
+      $sid = New-Object System.Security.Principal.SecurityIdentifier (Resolve-GroupSid $Action.group $State)
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'None', 'None', 'Deny')))
+      $item.SetAccessControl($acl)
+      $record = [ordered]@{ path = $Action.target; sid = $sid.Value; rights = 0x1f01ff; inheritance = 0; propagation = 0; fileId = $id.fileId }
+      if (-not (Test-FileDenyAce $Action.target $record)) { throw "The deny ACE is not on $($Action.target) after applying it." }
+      $State.fileDenies += , $record
+    }
     'create-folder' {
       $allowed = @($SandboxRoot, (Join-Path $SandboxRoot 'runtime'), (Join-Path $SandboxRoot 'work'))
       if ($allowed -notcontains $Action.target) { throw "Unexpected folder $($Action.target)" }
@@ -648,6 +753,19 @@ function Invoke-RemovalAction($Action, $State) {
       $acl.RemoveAccessRuleSpecific($rule)
       $item.SetAccessControl($acl)
       $State.denyAces = @($State.denyAces | Where-Object { -not ($_.path -eq $ace.path -and $_.sid -eq $ace.sid) })
+    }
+    'remove-file-deny' {
+      $ace = $Action.ace
+      if (-not @($State.fileDenies | Where-Object { $_.path -ceq $ace.path -and $_.sid -eq $ace.sid -and $_.fileId -eq $ace.fileId })) { throw 'The file deny is not recorded.' }
+      $item = Get-Item -LiteralPath $ace.path -Force
+      if (-not ($item -is [System.IO.FileInfo]) -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "$($ace.path) is no longer a plain file." }
+      $id = Get-FileIdentity $ace.path
+      if (-not $id -or $id.fileId -ne $ace.fileId) { throw "$($ace.path) was replaced; not touching it." }
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+      $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $ace.sid), [System.Security.AccessControl.FileSystemRights][int]$ace.rights, 'None', 'None', 'Deny')
+      $acl.RemoveAccessRuleSpecific($rule)
+      $item.SetAccessControl($acl)
+      $State.fileDenies = @($State.fileDenies | Where-Object { -not ($_.path -ceq $ace.path -and $_.sid -eq $ace.sid) })
     }
     'remove-folder' {
       if ($State.folders -notcontains $Action.target) { throw "Folder $($Action.target) is not recorded" }
@@ -685,6 +803,11 @@ function Invoke-RemovalAction($Action, $State) {
         'deny-ace' {
           if (Test-DenyAce $Action.ace) { throw 'The recorded deny ACE is still there.' }
           $State.denyAces = @($State.denyAces | Where-Object { -not ($_.path -eq $Action.ace.path -and $_.sid -eq $Action.ace.sid) })
+        }
+        'file-deny' {
+          $id = if (Test-Path -LiteralPath $Action.ace.path -PathType Leaf) { Get-FileIdentity $Action.ace.path } else { $null }
+          if ($id -and $id.fileId -eq $Action.ace.fileId -and (Test-FileDenyAce $Action.ace.path $Action.ace)) { throw 'The recorded file deny is still there.' }
+          $State.fileDenies = @($State.fileDenies | Where-Object { -not ($_.path -ceq $Action.ace.path -and $_.sid -eq $Action.ace.sid) })
         }
         'folder' { if (Test-Path -LiteralPath $Action.target) { throw "$($Action.target) still exists." }; $State.folders = @($State.folders | Where-Object { $_ -ne $Action.target }) }
         'credential' { if (Test-Path -LiteralPath $CredentialFile) { throw 'The credential still exists.' }; $State.credentialFile = $null }
@@ -729,7 +852,9 @@ if (-not $WhatIfPreference -and -not $inventory.elevated -and @($result.actions 
   Stop-Setup 'This plan creates or deletes accounts: run it from an elevated PowerShell. Nothing was changed.'
 }
 
-$state = if ($inventory.state) { $inventory.state } else { [pscustomobject][ordered]@{ schema = 2; computer = $Computer; account = $null; group = $null; denyAces = @(); folders = @(); credentialFile = $null; pending = $null } }
+$state = if ($inventory.state) { $inventory.state } else { [pscustomobject][ordered]@{ schema = 2; computer = $Computer; account = $null; group = $null; denyAces = @(); fileDenies = @(); folders = @(); credentialFile = $null; pending = $null } }
+# A journal written before Step 1D.2F has no file denies.
+if (-not ($state.PSObject.Properties.Name -contains 'fileDenies')) { $state | Add-Member -NotePropertyName fileDenies -NotePropertyValue @() }
 foreach ($action in $result.actions) {
   if ($PSCmdlet.ShouldProcess($action.target, $action.description)) {
     $nonce = if ($action.kind -in 'create-group', 'create-user') { New-Nonce } else { $null }
@@ -743,7 +868,7 @@ foreach ($action in $result.actions) {
     Save-State $state
   }
 }
-if (-not $WhatIfPreference -and $Mode -eq 'remove' -and -not $state.account -and -not $state.group -and @($state.denyAces).Count -eq 0 -and @($state.folders).Count -eq 0 -and -not $state.credentialFile -and -not $state.pending) {
+if (-not $WhatIfPreference -and $Mode -eq 'remove' -and -not $state.account -and -not $state.group -and @($state.denyAces).Count -eq 0 -and @($state.fileDenies).Count -eq 0 -and @($state.folders).Count -eq 0 -and -not $state.credentialFile -and -not $state.pending) {
   Remove-Item -LiteralPath $StateFile -Force
 }
 exit 0

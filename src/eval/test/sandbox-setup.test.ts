@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { promisify } from 'node:util';
 import { denyRootFor, REPO_ROOT, SANDBOX_MARKER, SETUP_SCRIPT } from '../sandbox/config.ts';
-import { ADMINISTRATORS_SID, evalIdentity, evalPrincipals, evalReadAccess, INHERIT, Inventory, isWithin, markerFor, normalizeRemote, planHash, planRemoval, planSetup, PROPAGATE, RIGHTS, USERS_SID, verifySetup } from '../sandbox/setup-plan.ts';
-import type { AclShape, Ace, ActionKind, ChildScan, PathInventory, Plan, Principal, SetupState, SiblingScan } from '../sandbox/setup-plan.ts';
+import { ADMINISTRATORS_SID, evalIdentity, evalPrincipals, evalReadAccess, INHERIT, Inventory, isWithin, markerFor, normalizeRemote, planHash, planRemoval, planSetup, PROPAGATE, RIGHTS, SetupState as SetupStateSchema, USERS_SID, verifySetup } from '../sandbox/setup-plan.ts';
+import type { AclShape, Ace, ActionKind, ChildScan, PathInventory, Plan, Principal, ProtectedFile, SetupState, SiblingScan } from '../sandbox/setup-plan.ts';
 
 // R4b Step 1D: the setup planner (pure, synthetic inventories, ACLs and tokens) and setup.ps1's
 // no-mutation modes. No account, group or ACL is ever created or changed here; the PowerShell runs
@@ -52,6 +52,16 @@ const cleanSiblings = (edit: Partial<SiblingScan> = {}): SiblingScan => ({
   sensitiveFiles: [],
   ...edit,
 });
+/** Five synthetic files approved for targeted protection (Step 1D.2F), listed in the developer's private list. */
+const LIST_FILE = 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-protected-files.json';
+const PFILES = ['C:\\GIT\\alpha\\.env.local', 'C:\\GIT\\beta\\.npmrc', 'C:\\GIT\\gamma\\google-services.json', 'C:\\GIT\\gamma\\android\\app\\google-services.json', 'C:\\GIT\\gamma\\android\\app\\debug.keystore'];
+const fileIdOf = (i: number) => `0000abcd-${String(i + 1).padStart(16, '0')}`;
+// A file under C:\GIT today: the inherited copies of C:\'s rules, without inheritance flags.
+const inheritedFileAces = (): Ace[] => [{ ...admins, inheritance: 0 }, { ...system, inheritance: 0 }, ace('BUILTIN\\Users', USERS_SID, 'Allow', RIGHTS.READ_AND_EXECUTE, true, 0), ace('NT AUTHORITY\\Authenticated Users', 'S-1-5-11', 'Allow', 0x1301bf, true, 0)];
+const fileDeny = () => groupAce('Deny', RIGHTS.FULL_CONTROL, false, 0);
+const pfile = (p: string, i: number, edit: Partial<ProtectedFile> = {}): ProtectedFile => ({ path: p, canonical: p, exists: true, isFile: true, reparse: false, linkComponents: [], fileId: fileIdOf(i), links: 1, acl: pathInv(p, inheritedFileAces()), ...edit });
+const listJson = (files: unknown = PFILES) => JSON.stringify({ schema: 1, files });
+const fileRecord = (i: number) => ({ path: PFILES[i]!, sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 0, propagation: 0, fileId: fileIdOf(i) });
 // Children of the repository today: Users and Authenticated Users inherited from C:\ (files carry the copies without inheritance flags).
 const openChildren = () => [shape(true, [users(), authUsers()], 400), shape(false, [users(true, 0), authUsers(0)], 600)];
 // After the deny: the inherited copy of the group's deny comes first (nearer parent).
@@ -83,6 +93,7 @@ function inventory(edit: (inv: Inventory) => void = () => {}): Inventory {
     childScan: scan(REPO, openChildren()),
     protectedRepo: { git: 'dir', remotes: [REMOTE], worktrees: [], alternates: false },
     siblingScan: cleanSiblings(),
+    protectedFiles: { listFile: LIST_FILE, listJson: listJson(), files: PFILES.map((p, i) => pfile(p, i)) },
     privateRoots: ['C:\\Users\\dev', 'C:\\Users\\dev\\.claude', 'C:\\Users\\dev\\AppData\\Local\\Temp'].map((p) => pathInv(p, [system, dev])),
     sandbox: { root: pathInv('C:\\td-eval', [], false), runtime: pathInv('C:\\td-eval\\runtime', [], false), work: pathInv('C:\\td-eval\\work', [], false), reparsePoints: 0, runtimeScan: scan('C:\\td-eval\\runtime', []) },
     credentialFileExists: false,
@@ -96,7 +107,7 @@ function inventory(edit: (inv: Inventory) => void = () => {}): Inventory {
 }
 
 const fullAces = () => [{ ...system, inherited: false }, { ...admins, inherited: false }, { ...dev, inherited: false }];
-const emptyState = (): SetupState => ({ schema: 2, computer: PC, account: null, group: null, denyAces: [], folders: [], credentialFile: null, pending: null });
+const emptyState = (): SetupState => ({ schema: 2, computer: PC, account: null, group: null, denyAces: [], fileDenies: [], folders: [], credentialFile: null, pending: null });
 
 /** The inventory after a successful Apply, a staged runtime and an observed token. */
 function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
@@ -109,6 +120,7 @@ function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
     inv.observedTokenJson = JSON.stringify(TOKEN);
     inv.denyRoot.aces = [groupAce('Deny', RIGHTS.FULL_CONTROL, false), ...inv.denyRoot.aces];
     inv.childScan = scan(REPO, deniedChildren());
+    for (const f of inv.protectedFiles.files) f.acl.aces = [fileDeny(), ...f.acl.aces];
     inv.sandbox = {
       root: pathInv('C:\\td-eval', fullAces(), true, true),
       runtime: pathInv('C:\\td-eval\\runtime', [...fullAces(), groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false)], true, true),
@@ -121,6 +133,7 @@ function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
       account: { name: 'td-eval', sid: ACCOUNT_SID, nonce: U_NONCE },
       group: { name: 'td-eval-sandbox', sid: GROUP_SID, nonce: G_NONCE },
       denyAces: [{ path: REPO, sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }],
+      fileDenies: PFILES.map((_, i) => fileRecord(i)),
       folders: ['C:\\td-eval', 'C:\\td-eval\\runtime', 'C:\\td-eval\\work'],
       credentialFile: inv.config.credentialFile,
     };
@@ -177,7 +190,7 @@ describe('setup plan (dry-run planning)', () => {
   test('a fresh machine: group, standard user, memberships, one deny ACE on the repository, three protected folders', () => {
     const plan = planSetup(inventory());
     assert.equal(plan.blocked, false);
-    assert.deepEqual(kinds(plan), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder']);
+    assert.deepEqual(kinds(plan), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', ...PFILES.map(() => 'add-file-deny'), 'create-folder', 'create-folder', 'create-folder']);
     assert.deepEqual(plan.actions.filter((a) => a.requiresElevation).map((a) => a.kind), ['create-group', 'create-user', 'add-member', 'add-member']);
     assert.equal(plan.actions[2]!.group, USERS_SID);
     assert.match(plan.findings.find((f) => f.topic === 'deny-root')!.message, /C:\\GIT\\test-detective is NOT blocked: the evaluation account could read it today \(BUILTIN\\Users: Allow ReadAndExecute \(inherited\)/);
@@ -451,6 +464,7 @@ describe('rollback plan', () => {
     const plan = planRemoval(applied());
     assert.deepEqual(plan.actions.map((a) => [a.kind, a.target]), [
       ['remove-deny-ace', REPO],
+      ...PFILES.map((p) => ['remove-file-deny', p]),
       ['remove-folder', 'C:\\td-eval\\runtime'],
       ['remove-folder', 'C:\\td-eval\\work'],
       ['remove-folder', 'C:\\td-eval'],
@@ -474,6 +488,7 @@ describe('rollback plan', () => {
     }));
     assert.deepEqual(resumed.actions.map((a) => [a.kind, a.record ?? null, a.target]), [
       ['forget-record', 'deny-ace', REPO],
+      ...PFILES.map((p) => ['remove-file-deny', null, p]),
       ['forget-record', 'folder', 'C:\\td-eval\\runtime'],
       ['forget-record', 'folder', 'C:\\td-eval\\work'],
       ['remove-folder', null, 'C:\\td-eval'],
@@ -679,6 +694,142 @@ describe('R4b Step 1D.2E: copies of the answers next to the repository block ins
   });
 });
 
+describe('R4b Step 1D.2F: a targeted deny on each listed file', () => {
+  const planWith = (edit: (inv: Inventory) => void) => planSetup(inventory(edit));
+  const fileBlockers = (plan: Plan) => blockers(plan).filter((b) => !/already exists/.test(b));
+  const editFile = (i: number, edit: Partial<ProtectedFile>) => (inv: Inventory) => Object.assign(inv.protectedFiles.files[i]!, edit);
+
+  test('one journaled add-file-deny per listed file, after the repository deny; every path and file identity is in the reviewed hash; the other operations are unchanged', () => {
+    const plan = planSetup(inventory());
+    const denies = plan.actions.filter((a) => a.kind === 'add-file-deny');
+    assert.deepEqual(denies.map((a) => [a.target, a.fileId, a.group, a.requiresElevation]), PFILES.map((p, i) => [p, fileIdOf(i), `${PC}\\td-eval-sandbox`, false]));
+    for (const a of denies) assert.match(a.description, /Add one explicit Deny FullControl ACE for TESTPC\\td-eval-sandbox to the file .* only \(no inheritance; file identity [0-9a-f-]+\)\. The file's contents are never opened; every existing ACE stays\./);
+    assert.deepEqual(kinds(plan).filter((k) => k !== 'add-file-deny'), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder'], 'account, group, repository and folder operations as before');
+    assert.equal(plan.actions.find((a) => a.kind === 'add-deny-ace')!.target, REPO);
+    assert.notEqual(planWith(editFile(2, { fileId: '0000abcd-9999999999999999' })).sha256, plan.sha256, 'a replaced file changes the hash');
+    assert.notEqual(planWith((inv) => (inv.protectedFiles.listJson = listJson(PFILES.slice(0, 4)))).sha256, plan.sha256, 'a shorter list changes the hash');
+  });
+
+  test('fails closed on the list: missing, not JSON, wrong shape, empty, duplicated, too long, or naming a file inside the repository', () => {
+    const cases: [(inv: Inventory) => void, RegExp][] = [
+      [(inv) => (inv.protectedFiles.listJson = null), /eval-protected-files\.json does not exist/],
+      [(inv) => (inv.protectedFiles.listJson = '{not json'), /is not valid JSON/],
+      [(inv) => (inv.protectedFiles.listJson = JSON.stringify({ schema: 2, files: PFILES })), /is not a valid list/],
+      [(inv) => (inv.protectedFiles.listJson = listJson([])), /is not a valid list/],
+      [(inv) => (inv.protectedFiles.listJson = listJson([PFILES[0], PFILES[0]!.toUpperCase()])), /twice/],
+      [(inv) => (inv.protectedFiles.listJson = listJson(Array.from({ length: 21 }, (_, i) => `C:\\GIT\\x\\f${i}`))), /more than 20: targeted protection, not a blanket change/],
+      [(inv) => ((inv.protectedFiles.listJson = listJson([`${REPO}\\evals\\x.json`])), inv.protectedFiles.files.push(pfile(`${REPO}\\evals\\x.json`, 7))), /inside the protected repository or the sandbox root/],
+    ];
+    for (const [edit, message] of cases) {
+      const plan = planWith(edit);
+      assert.match(fileBlockers(plan).join(), message);
+      assert.deepEqual(plan.actions, [], 'nothing at all is planned');
+      assert.ok(failed(applied(edit)).includes('file-denies'));
+    }
+  });
+
+  test('refuses a missing file, a folder, a symlink, a path through a junction, an alias spelling, hard links, an unreadable identity or ACL, or an account-owned or account-granted file; one bad file blocks the whole plan', () => {
+    const cases: [Partial<ProtectedFile>, RegExp][] = [
+      [{ exists: false }, /it does not exist/],
+      [{ isFile: false }, /it is not a file/],
+      [{ reparse: true }, /it is a link \(symlink or other reparse point\)/],
+      [{ linkComponents: ['C:\\GIT\\gamma'] }, /its path goes through a link \(C:\\GIT\\gamma\)/],
+      [{ canonical: 'C:\\GIT\\gamma\\GOOGLE~1.JSO' }, /listed under another spelling than its own/],
+      [{ canonical: null }, /on-disk spelling could not be resolved/],
+      [{ links: 2 }, /it has 2 names \(hard links\)/],
+      [{ fileId: null }, /file identity could not be read/],
+      [{ acl: { ...pathInv(PFILES[2]!, []), protected: null } }, /its ACL could not be read/],
+      [{ acl: pathInv(PFILES[2]!, inheritedFileAces(), true, false, 'S-1-5-11') }, /owned by S-1-5-11, an identity of the evaluation account/],
+      [{ acl: pathInv(PFILES[2]!, [users(false, 0), ...inheritedFileAces()]) }, /explicit allow for the evaluation account \(BUILTIN\\Users\)/],
+    ];
+    for (const [edit, message] of cases) {
+      const plan = planWith(editFile(2, edit));
+      assert.match(fileBlockers(plan).join(), new RegExp(`Cannot protect ${PFILES[2]!.replaceAll('\\', '\\\\').replaceAll('.', '\\.')}: .*${message.source}`), JSON.stringify(edit));
+      assert.deepEqual(plan.actions, [], `${JSON.stringify(edit)}: no partial protection`);
+    }
+    assert.match(fileBlockers(planWith((inv) => inv.protectedFiles.files.pop())).join(), /Cannot protect .*debug\.keystore: it was not inventoried/);
+  });
+
+  test('a pre-existing unrelated deny ACE stays: the plan adds only its own ACE, Verify passes, and Remove takes out exactly the recorded one', () => {
+    const unrelated = ace('Everyone', 'S-1-1-0', 'Deny', RIGHTS.WRITE_DATA, false, 0);
+    const before = planWith((inv) => (inv.protectedFiles.files[0]!.acl.aces = [unrelated, ...inheritedFileAces()]));
+    assert.equal(before.blocked, false);
+    assert.ok(before.actions.some((a) => a.kind === 'add-file-deny' && a.target === PFILES[0]));
+    const after = applied((inv) => (inv.protectedFiles.files[0]!.acl.aces = [fileDeny(), unrelated, ...inheritedFileAces()]));
+    assert.deepEqual(failed(after), []);
+    const removal = planRemoval(after).actions.find((a) => a.kind === 'remove-file-deny' && a.target === PFILES[0])!;
+    assert.deepEqual(removal.ace, fileRecord(0), 'the recorded group deny only, never the unrelated ACE');
+    assert.match(fileBlockers(planWith((inv) => (inv.protectedFiles.files[1]!.acl.aces = [groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false, 0), ...inheritedFileAces()]))).join(), /explicit allow for the evaluation account|another explicit ACE for TESTPC\\td-eval-sandbox/);
+    assert.match(fileBlockers(planSetup(applied((inv) => (inv.protectedFiles.files[1]!.acl.aces = [groupAce('Deny', RIGHTS.WRITE_DATA, false, 0), ...inheritedFileAces()])))).join(), /another explicit ACE for TESTPC\\td-eval-sandbox; not changing it/, 'a deny of other rights is not ours');
+  });
+
+  test('Verify: every listed file must carry the recorded deny, on the same file, effective for read and write; a replaced file or a missing ACE fails', () => {
+    assert.deepEqual(failed(applied()), []);
+    assert.match(verifySetup(applied()).checks.find((c) => c.id === 'file-denies')!.detail, /5 listed files carry the recorded deny, on the same file, effective for read and write/);
+    const missing = applied((inv) => (inv.protectedFiles.files[3]!.acl.aces = inheritedFileAces()));
+    assert.deepEqual(failed(missing), ['file-denies']);
+    assert.match(verifySetup(missing).checks.find((c) => c.id === 'file-denies')!.detail, /android\\app\\google-services\.json: the deny ACE is missing/);
+    // Replaced after setup (an editor's save-by-rename, a restore): a new file inherits the folder's rules only.
+    const replaced = applied((inv) => Object.assign(inv.protectedFiles.files[4]!, { fileId: '0000abcd-7777777777777777', acl: pathInv(PFILES[4]!, inheritedFileAces()) }));
+    assert.deepEqual(failed(replaced), ['file-denies']);
+    assert.match(verifySetup(replaced).checks.find((c) => c.id === 'file-denies')!.detail, /debug\.keystore: replaced after it was protected/);
+    assert.match(blockers(planSetup(replaced)).join(), /debug\.keystore was replaced after it was protected .*run -Remove to clear the record, then apply again/);
+    const copied = applied((inv) => (inv.protectedFiles.files[4]!.fileId = '0000abcd-7777777777777777'));
+    assert.deepEqual(failed(copied), ['file-denies'], 'even with the ACE copied onto the new file');
+    assert.deepEqual(failed(applied((inv) => (inv.state!.fileDenies = inv.state!.fileDenies.slice(1)))), ['file-denies'], 'an ACE this script did not record');
+    assert.deepEqual(failed(applied((inv) => (inv.protectedFiles.listJson = null))), ['file-denies']);
+  });
+
+  test('the protected files also satisfy the sensitive-files check once denied', () => {
+    const sensitive = (aces: Ace[]) => cleanSiblings({ sensitiveFiles: PFILES.map((p) => pathInv(p, aces)) });
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = sensitive([fileDeny(), ...inheritedFileAces()])))), []);
+    assert.deepEqual(failed(applied((inv) => (inv.siblingScan = sensitive(inheritedFileAces())))), ['sensitive-files']);
+  });
+
+  test('an interrupted add-file-deny: applied -> adopted with the file identity; not applied -> planned again; no group -> discarded; an uninventoried file -> refused', () => {
+    const groupOnly = (inv: Inventory) => {
+      inv.group = { name: 'td-eval-sandbox', exists: true, sid: GROUP_SID, description: markerFor(G_NONCE), memberships: [], enabled: null, profilePath: null };
+      inv.state = { ...emptyState(), group: { name: 'td-eval-sandbox', sid: GROUP_SID, nonce: G_NONCE }, pending: pending('add-file-deny', PFILES[1]!) };
+    };
+    const adopted = planSetup(inventory((inv) => (groupOnly(inv), (inv.protectedFiles.files[1]!.acl.aces = [fileDeny(), ...inheritedFileAces()]))));
+    assert.equal(adopted.actions[0]!.kind, 'resolve-pending');
+    assert.equal(adopted.actions[0]!.resolution, 'adopt');
+    assert.deepEqual(adopted.actions[0]!.ace, fileRecord(1));
+    assert.ok(!adopted.actions.some((a) => a.kind === 'add-file-deny' && a.target === PFILES[1]), 'not added twice');
+    const redo = planSetup(inventory(groupOnly));
+    assert.equal(redo.actions[0]!.resolution, 'discard');
+    assert.ok(redo.actions.some((a) => a.kind === 'add-file-deny' && a.target === PFILES[1]), 'planned again');
+    assert.equal(planSetup(inventory((inv) => (inv.state = { ...emptyState(), pending: pending('add-file-deny', PFILES[1]!) }))).actions[0]!.resolution, 'discard');
+    assert.match(blockers(planSetup(inventory((inv) => (groupOnly(inv), inv.protectedFiles.files.splice(1, 1))))).join(), /interrupted file deny was for .*\.npmrc, which this run could not inventory/);
+    const removal = planRemoval(inventory((inv) => (groupOnly(inv), (inv.protectedFiles.files[1]!.acl.aces = [fileDeny(), ...inheritedFileAces()]))));
+    assert.deepEqual(kinds(removal).slice(0, 2), ['resolve-pending', 'remove-file-deny'], 'an interrupted apply is rolled back too');
+  });
+
+  test('restartable rollback: gone files, gone ACEs and replaced files clear their records; a replaced file carrying the same ACE, a link or an uninventoried record stops it; a resumed run removes the rest', () => {
+    const forgets = (plan: Plan) => plan.actions.filter((a) => a.record === 'file-deny').map((a) => a.target);
+    assert.deepEqual(forgets(planRemoval(applied((inv) => (inv.protectedFiles.files[0]!.exists = false)))), [PFILES[0]]);
+    assert.deepEqual(forgets(planRemoval(applied((inv) => (inv.protectedFiles.files[1]!.acl.aces = inheritedFileAces())))), [PFILES[1]]);
+    assert.deepEqual(forgets(planRemoval(applied((inv) => Object.assign(inv.protectedFiles.files[2]!, { fileId: '0000abcd-8888888888888888', acl: pathInv(PFILES[2]!, inheritedFileAces()) })))), [PFILES[2]]);
+    assert.match(blockers(planRemoval(applied((inv) => (inv.protectedFiles.files[2]!.fileId = '0000abcd-8888888888888888')))).join(), /was replaced .* and the new file carries the same deny ACE; this script did not add it there/);
+    assert.match(blockers(planRemoval(applied((inv) => (inv.protectedFiles.files[3]!.reparse = true)))).join(), /is now a link, reached through one/);
+    assert.match(blockers(planRemoval(applied((inv) => inv.protectedFiles.files.pop()))).join(), /debug\.keystore is recorded as protected but was not inventoried/);
+    const resumed = planRemoval(applied((inv) => {
+      inv.state!.fileDenies = inv.state!.fileDenies.slice(2);
+      for (const f of inv.protectedFiles.files.slice(0, 2)) f.acl.aces = inheritedFileAces();
+    }));
+    assert.deepEqual(resumed.actions.filter((a) => a.kind === 'remove-file-deny').map((a) => a.target), PFILES.slice(2));
+    assert.equal(resumed.blocked, false);
+    assert.equal(blockers(planRemoval(applied((inv) => (inv.protectedFiles.listJson = null)))).length, 0, 'a missing list never blocks a rollback');
+  });
+
+  test('a journal written before Step 1D.2F (no fileDenies) still parses; a recorded file that is no longer listed stops Apply', () => {
+    const old: Record<string, unknown> = { ...emptyState() };
+    delete old.fileDenies;
+    assert.deepEqual(SetupStateSchema.parse(old).fileDenies, []);
+    assert.match(blockers(planSetup(applied((inv) => (inv.protectedFiles.listJson = listJson(PFILES.slice(1)))))).join(), /\.env\.local is recorded as protected but is no longer listed; run -Remove first/);
+  });
+});
+
 describe('setup.ps1 never changes anything without -Apply/-Remove and the reviewed hash', () => {
   const script = readFileSync(SETUP_SCRIPT, 'utf8');
   // Commands and .NET calls that persist a change (in-memory ACL objects are not listed).
@@ -726,6 +877,20 @@ describe('setup.ps1 never changes anything without -Apply/-Remove and the review
     assert.doesNotMatch(script, /New-Item -ItemType Directory -Path \$Action\.target/);
     assert.doesNotMatch(script, /\[string\]\$(CredentialFile|StateFile|TokenFile)/, 'no parameter can redirect a write');
     assert.match(script, /\$Cli = Join-Path \$RepoRoot 'src\\eval\\sandbox\\setup-cli\.ts'/);
+  });
+
+  test('R4b Step 1D.2F: a file deny changes one file by one ACE without inheritance; protected files are opened for attributes and ACLs only, never for their contents', () => {
+    assert.match(script, /FileSystemAccessRule\(\$sid, 'FullControl', 'None', 'None', 'Deny'\)/, 'no inheritance flags: nothing propagates');
+    assert.match(script, /CreateFileW\(path, 0x80, 7, IntPtr\.Zero, 3, 0x00200000 \| 0x02000000/, 'FILE_READ_ATTRIBUTES only, links not followed');
+    const body = (name: string) => {
+      const start = script.indexOf(`function ${name}`);
+      assert.ok(start >= 0, name);
+      return script.slice(start, start + /\r?\n\}/.exec(script.slice(start))!.index);
+    };
+    for (const fn of ['Get-ProtectedFileInventory', 'Get-FileIdentity', 'Test-FileDenyAce']) assert.doesNotMatch(body(fn), /ReadAll|Get-Content|OpenRead|OpenText|StreamReader|Import-|Copy-Item|Get-FileHash/, fn);
+    assert.deepEqual(body('Get-ProtectedFiles').match(/ReadAll\w*\(\$?\w+/g), ['ReadAllText($ProtectedListFile'], 'the only file read there is the private list');
+    assert.doesNotMatch(script, /Get-FileHash|HashAlgorithm|SHA256/);
+    assert.match(script, /'add-file-deny' \{\s+# Only a file the reviewed list names/, 'the apply step re-checks the list, the file kind, its identity and its links');
   });
 
   test('no secret handling shortcuts: no plain-text secure strings, no Invoke-Expression, nothing printed from the password', () => {
@@ -788,6 +953,19 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     const script = path.join(repo, 'scripts', 'eval-sandbox', 'setup.ps1');
     const appData = path.join(tmp, 'appdata');
     await mkdir(appData);
+    // Five disposable stand-ins for the protected files (Step 1D.2F), each with a marker that must never be read out.
+    const creds = path.join(tmp, 'creds');
+    const protectedFiles = ['alpha\\.env.local', 'beta\\.npmrc', 'gamma\\google-services.json', 'gamma\\android\\app\\google-services.json', 'gamma\\android\\app\\debug.keystore'].map((f) => path.join(creds, f));
+    for (const [i, f] of protectedFiles.entries()) {
+      await mkdir(path.dirname(f), { recursive: true });
+      await writeFile(f, `${CONTENT_MARKER}-${i}`);
+    }
+    const listFile = path.join(appData, 'test-detective', 'eval-protected-files.json');
+    const writeList = async (files: string[]) => {
+      await mkdir(path.dirname(listFile), { recursive: true });
+      await writeFile(listFile, JSON.stringify({ schema: 1, files }));
+    };
+    await writeList(protectedFiles);
     const name = `tdt${Date.now().toString(36).slice(-6)}`;
     const args = ['-Account', `${name}a`, '-Group', `${name}g`, '-SandboxRoot', path.join(tmp, 'sandbox')];
     const secret = path.join(appData, 'test-detective');
@@ -800,10 +978,14 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
         return { code: e.code, stdout: e.stdout, stderr: e.stderr };
       }
     };
-    const sddl = async () => (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Acl -LiteralPath '${repo}').Sddl; (Get-Acl -LiteralPath '${path.join(repo, 'repo-a', 'sub', 'file.txt')}').Sddl`], { windowsHide: true })).stdout;
-    return { tmp, parent, repo, script, appData, secret, name, args, run, sddl, sandboxRoot: path.join(tmp, 'sandbox') };
+    // The repository, a file in it, the folders next to it and the protected files (and their folders).
+    const watched = [repo, path.join(repo, 'repo-a', 'sub', 'file.txt'), parent, creds, ...protectedFiles.flatMap((f) => [f, path.dirname(f)])];
+    const sddl = async () => (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', watched.map((p) => `(Get-Acl -LiteralPath '${p}').Sddl`).join('; ')], { windowsHide: true })).stdout;
+    return { tmp, parent, repo, script, appData, secret, name, args, run, sddl, sandboxRoot: path.join(tmp, 'sandbox'), creds, protectedFiles, listFile, writeList };
   }
   const REPO_ENTRIES = ['.git', 'node_modules', 'package.json', 'repo-a', 'repo-b', 'scripts', 'src'];
+  const CONTENT_MARKER = 'TD-CRED-CONTENT-1d2f';
+  const KINDS_13 = ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'create-folder', 'create-folder', 'create-folder'];
 
   test('plan, -WhatIf and refusals: no account, group, folder, file or ACL appears; arbitrary destinations are not accepted', async (t) => {
     const s = await sandbox(t);
@@ -812,7 +994,10 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.equal(plan.code, 0, plan.stderr);
     const parsed = JSON.parse(plan.stdout) as { sha256: string; actions: { kind: string; description: string }[]; blocked: boolean };
     assert.equal(parsed.blocked, false);
-    assert.deepEqual(parsed.actions.map((a) => a.kind), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder']);
+    assert.deepEqual(parsed.actions.map((a) => a.kind), KINDS_13);
+    const fileActions = (parsed.actions as Plan['actions']).filter((a) => a.kind === 'add-file-deny');
+    assert.deepEqual(fileActions.map((a) => a.target), s.protectedFiles, 'exactly the listed files, in list order');
+    assert.ok(fileActions.every((a) => /^[0-9a-f]{8}-[0-9a-f]{16}$/.test(a.fileId!)), 'each bound to its file identity');
     assert.match(parsed.actions[4]!.description, new RegExp(`on ${s.repo.replaceAll('\\', '\\\\')}, inherited`), 'the deny root is the repository the script lives in');
     assert.match(parsed.actions[4]!.description, new RegExp(`Scope: the protected repository .* only: \\d+ items in 7 top-level entries \\(${REPO_ENTRIES.join(', ').replaceAll('.', '\\.')}\\)\\. Folders next to it under .* are not denied`), 'the scope names every top-level entry');
 
@@ -831,15 +1016,22 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
 
     const whatIf = await s.run(['-Apply', '-WhatIf', '-PlanSha256', parsed.sha256]);
     assert.equal(whatIf.code, 0, whatIf.stderr);
-    assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, 8, 'every planned change is described');
+    assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, 13, 'every planned change is described');
 
-    assert.equal(await s.sddl(), before, 'the repository ACLs are byte-identical');
-    assert.deepEqual((await readdir(s.tmp)).sort(), ['appdata', 'parent'], 'no sandbox folder was created');
-    assert.deepEqual(await readdir(s.appData), [], 'no credential, journal or token was written');
+    assert.equal(await s.sddl(), before, 'the repository, the folders next to it and the protected files keep byte-identical ACLs');
+    assert.deepEqual((await readdir(s.tmp)).sort(), ['appdata', 'creds', 'parent'], 'no sandbox folder was created');
+    assert.deepEqual(await readdir(s.secret), ['eval-protected-files.json'], 'no credential, journal or token was written');
+    for (const out of [plan.stdout, whatIf.stdout, whatIf.stderr]) assert.ok(!out.includes(CONTENT_MARKER), 'no protected file content in the output');
     const again = JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string };
     assert.equal(again.sha256, parsed.sha256, 'nothing changed in between');
     await mkdir(path.join(s.parent, 'unrelated-repo', 'src'), { recursive: true });
     assert.equal((JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string }).sha256, parsed.sha256, 'work next to the repository does not change the reviewed hash');
+    // A protected file replaced (deleted and written again): new identity, new hash.
+    await rm(s.protectedFiles[1]!);
+    await writeFile(s.protectedFiles[1]!, `${CONTENT_MARKER}-1`);
+    const replaced = JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string };
+    assert.notEqual(replaced.sha256, parsed.sha256, 'a replaced protected file changes the reviewed hash');
+    assert.notEqual((await s.run(['-Apply', '-WhatIf', '-PlanSha256', parsed.sha256])).code, 0, 'the old hash is refused');
     await writeFile(path.join(s.repo, 'repo-c.txt'), '');
     assert.notEqual((JSON.parse((await s.run(['-Json'])).stdout) as { sha256: string }).sha256, parsed.sha256, 'a new top-level entry changes the reviewed hash');
   });
@@ -883,7 +1075,7 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
       assert.equal(r.code, 1, `${bad} is refused`);
       assert.match(r.stderr, /is not allowed|Not an absolute drive path/);
     }
-    assert.deepEqual(await readdir(s.appData), [], 'nothing was written');
+    assert.deepEqual(await readdir(s.secret), ['eval-protected-files.json'], 'nothing was written');
   });
 
   test('-InventoryOnly: the inventory validates, every scanned item is in exactly one ACL shape or a link, and the runtime is scanned', async (t) => {
@@ -903,6 +1095,10 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.equal(inv.siblingScan.root, s.parent);
     assert.equal(inv.siblingScan.scanned, 0, 'the repository itself is not part of the sibling search');
     assert.equal(inv.siblingScan.errors, 0);
+    assert.equal(inv.protectedFiles.listFile, s.listFile);
+    assert.deepEqual(inv.protectedFiles.files.map((f) => [f.path, f.canonical, f.exists, f.isFile, f.reparse, f.linkComponents.length, f.links]), s.protectedFiles.map((f) => [f, f, true, true, false, 0, 1]));
+    assert.ok(inv.protectedFiles.files.every((f) => /^[0-9a-f]{8}-[0-9a-f]{16}$/.test(f.fileId!) && f.acl.protected === false));
+    assert.ok(!r.stdout.includes(CONTENT_MARKER), 'metadata only: no protected file content in the inventory');
     assert.ok(childScan.shapes.every((sh) => sh.aces.every((a) => a.sid !== inv.developer.sid && a.sid !== 'S-1-5-18')), 'trusted principals are left out of the shapes');
     assert.equal(inv.sandbox.runtimeScan.scanned, 2);
     assert.equal(inv.state, null);
@@ -944,7 +1140,59 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     for (const out of [r.stdout, r.stderr, invText]) {
       for (const marker of ['TD-TRUTH-CONTENT', 'TD-SECRET-TOKEN', 'TD-ENV-CONTENT']) assert.ok(!out.includes(marker), `${marker} never appears`);
     }
-    assert.deepEqual(await readdir(s.appData), [], 'nothing was written');
+    assert.deepEqual(await readdir(s.secret), ['eval-protected-files.json'], 'nothing was written');
+  });
+
+  test('R4b Step 1D.2F: a listed file that is missing, a folder, a hard link, reached through a junction, spelled differently (casing, 8.3 alias) or a symlink blocks the whole plan; nothing is read or changed', async (t) => {
+    const s = await sandbox(t);
+    const [a, b, c] = s.protectedFiles as [string, string, string];
+    const before = await s.sddl();
+    const cases: [string, string, RegExp][] = [
+      ['missing', path.join(s.creds, 'nope', '.env'), /it does not exist/],
+      ['a folder', path.join(s.creds, 'alpha'), /it is not a file/],
+      ['another casing', b.toUpperCase(), /listed under another spelling than its own/],
+    ];
+    await link(c, path.join(s.creds, 'second-name.json'));
+    cases.push(['a hard link', c, /it has 2 names \(hard links\)/]);
+    const via = path.join(s.tmp, 'creds-via');
+    await symlink(path.join(s.creds, 'beta'), via, 'junction');
+    cases.push(['a junction on the path', path.join(via, '.npmrc'), /its path goes through a link/]);
+    const short = (await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFile('${b}').ShortPath`], { windowsHide: true })).stdout.trim();
+    if (short.toLowerCase() !== b.toLowerCase()) cases.push(['an 8.3 alias', short, /listed under another spelling than its own/]);
+    else t.diagnostic('8.3 names are disabled on this volume; the alias case is skipped');
+    try {
+      await symlink(b, path.join(s.creds, 'link.npmrc'), 'file');
+      cases.push(['a symlink', path.join(s.creds, 'link.npmrc'), /it is a link/]);
+    } catch {
+      t.diagnostic('file symlinks are not permitted on this machine; the symlink case is covered by the planner tests');
+    }
+    for (const [name, file, message] of cases) {
+      await s.writeList([a, file]);
+      const r = await s.run(['-Json']);
+      assert.equal(r.code, 2, `${name}: ${r.stderr}`);
+      const plan = JSON.parse(r.stdout) as Plan;
+      assert.deepEqual(plan.actions, [], `${name}: nothing is planned, not even for the valid file`);
+      assert.match(blockers(plan).join(), message, name);
+      assert.ok(!r.stdout.includes(CONTENT_MARKER), name);
+    }
+    assert.equal(await s.sddl(), before, 'no ACL changed');
+    for (const [i, f] of s.protectedFiles.entries()) assert.equal(await readFile(f, 'utf8'), `${CONTENT_MARKER}-${i}`, 'contents untouched');
+  });
+
+  test('R4b Step 1D.2F: -Remove -WhatIf on a synthetic journal with file denies clears records whose ACE is absent or whose file was replaced, and touches nothing', async (t) => {
+    const s = await sandbox(t);
+    const inv = Inventory.parse(JSON.parse((await s.run(['-InventoryOnly'])).stdout));
+    const record = (i: number, fileId: string) => ({ path: s.protectedFiles[i], sid: 'S-1-5-21-1-2-3-99902', rights: RIGHTS.FULL_CONTROL, inheritance: 0, propagation: 0, fileId });
+    await syntheticState(s, (state) => (state.fileDenies = [record(0, inv.protectedFiles.files[0]!.fileId!), record(1, '00000000-0000000000000001')]));
+    const before = await snapshot(s);
+    const plan = JSON.parse((await s.run(['-Remove', '-Json'])).stdout) as Plan;
+    assert.equal(plan.blocked, false, JSON.stringify(plan.findings));
+    assert.deepEqual(plan.actions.filter((a) => a.record === 'file-deny').map((a) => a.target), s.protectedFiles.slice(0, 2));
+    assert.ok(!plan.actions.some((a) => a.kind === 'remove-file-deny'), 'no ACE of this script is on either file');
+    const whatIf = await s.run(['-Remove', '-WhatIf', '-PlanSha256', plan.sha256]);
+    assert.equal(whatIf.code, 0, whatIf.stderr);
+    assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, plan.actions.length);
+    assert.deepEqual(await snapshot(s), before, 'journal byte-identical, files and ACLs untouched');
   });
 
   async function syntheticState(s: Awaited<ReturnType<typeof sandbox>>, edit: (state: Record<string, unknown>) => void = () => {}) {
@@ -1048,6 +1296,7 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     const t2 = await sandbox(t);
     const elsewhere = path.join(t2.tmp, 'elsewhere');
     await mkdir(elsewhere);
+    await rm(t2.secret, { recursive: true });
     await symlink(elsewhere, t2.secret, 'junction');
     const linked = await t2.run(['-Json']);
     assert.equal(linked.code, 1);
