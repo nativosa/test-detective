@@ -666,6 +666,15 @@ function Test-DenyAce($Record) {
   $false
 }
 
+# Whether the sandbox root carries exactly the recorded root-attributes Allow ACE (0x100080, no inheritance).
+function Test-RootAttributesAce($Record) {
+  $acl = (Get-Item -LiteralPath $SandboxRoot -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+  foreach ($r in $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+    if ("$($r.AccessControlType)" -eq 'Allow' -and $r.IdentityReference.Value -eq $Record.sid -and (ConvertTo-Rights ([int]$r.FileSystemRights)) -eq [uint32]$Record.rights -and [int]$r.InheritanceFlags -eq 0 -and [int]$r.PropagationFlags -eq 0) { return $true }
+  }
+  $false
+}
+
 # Reconciles the interrupted operation the planner identified, re-checking the exact identity first.
 # Only changes the journal in memory; the caller saves it.
 function Resolve-Pending($Action, $State) {
@@ -691,6 +700,10 @@ function Resolve-Pending($Action, $State) {
     'add-deny-ace' {
       if (-not (Test-DenyAce $Action.ace) -or $Action.ace.sid -ne $State.group.sid) { throw 'The recorded deny ACE is not on the deny root.' }
       $State.denyAces += , ([ordered]@{ path = $DenyRoot; sid = $Action.ace.sid; rights = 0x1f01ff; inheritance = 3; propagation = 0 })
+    }
+    'add-root-attributes' {
+      if ($Action.target -ne $SandboxRoot -or $Action.ace.sid -ne $State.group.sid -or -not (Test-RootAttributesAce $Action.ace)) { throw 'The recorded root-attributes ACE is not on the sandbox root.' }
+      $State.rootAces += , ([ordered]@{ path = $SandboxRoot; sid = $Action.ace.sid; rights = 0x100080; inheritance = 0; propagation = 0 })
     }
     'add-file-deny' {
       $id = Get-FileIdentity $Action.target
@@ -758,6 +771,22 @@ function Invoke-SetupAction($Action, $State, [string]$Nonce) {
       if (-not (Test-FileDenyAce $Action.target $record)) { throw "The deny ACE is not on $($Action.target) after applying it." }
       $State.fileDenies += , $record
     }
+    'add-root-attributes' {
+      # Exactly one Allow ACE on the sandbox root itself: ReadAttributes + Synchronize, no inheritance
+      # (so runtime and work keep their ACLs), on a root that still has exactly its protected ACL.
+      if ($Action.target -ne $SandboxRoot) { throw "Unexpected root $($Action.target)" }
+      $item = Get-Item -LiteralPath $SandboxRoot -Force
+      if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "$SandboxRoot is not a plain folder." }
+      if (-not (Test-FolderAcl $SandboxRoot)) { throw "$SandboxRoot no longer has its protected ACL." }
+      $sid = New-Object System.Security.Principal.SecurityIdentifier (Resolve-GroupSid $Action.group $State)
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+      if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $sid.Value }).Count -gt 0) { throw "$SandboxRoot already has an ACE for the group; not changing it." }
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]0x100080, 'None', 'None', 'Allow')))
+      $item.SetAccessControl($acl)
+      $record = [ordered]@{ path = $SandboxRoot; sid = $sid.Value; rights = 0x100080; inheritance = 0; propagation = 0 }
+      if (-not (Test-RootAttributesAce $record)) { throw "The root-attributes ACE is not on $SandboxRoot exactly as planned after applying it." }
+      $State.rootAces += , $record
+    }
     'create-folder' {
       $allowed = @($SandboxRoot, (Join-Path $SandboxRoot 'runtime'), (Join-Path $SandboxRoot 'work'))
       if ($allowed -notcontains $Action.target) { throw "Unexpected folder $($Action.target)" }
@@ -798,6 +827,17 @@ function Invoke-RemovalAction($Action, $State) {
       $acl.RemoveAccessRuleSpecific($rule)
       $item.SetAccessControl($acl)
       $State.fileDenies = @($State.fileDenies | Where-Object { -not ($_.path -ceq $ace.path -and $_.sid -eq $ace.sid) })
+    }
+    'remove-root-attributes' {
+      $ace = $Action.ace
+      if ($ace.path -ne $SandboxRoot) { throw "Unexpected root $($ace.path)" }
+      if (-not @($State.rootAces | Where-Object { $_.path -eq $ace.path -and $_.sid -eq $ace.sid })) { throw 'The root-attributes ACE is not recorded.' }
+      $item = Get-Item -LiteralPath $SandboxRoot -Force
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+      $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $ace.sid), [System.Security.AccessControl.FileSystemRights][int]$ace.rights, 'None', 'None', 'Allow')
+      $acl.RemoveAccessRuleSpecific($rule)
+      $item.SetAccessControl($acl)
+      $State.rootAces = @($State.rootAces | Where-Object { -not ($_.path -eq $ace.path -and $_.sid -eq $ace.sid) })
     }
     'remove-folder' {
       if ($State.folders -notcontains $Action.target) { throw "Folder $($Action.target) is not recorded" }
@@ -840,6 +880,10 @@ function Invoke-RemovalAction($Action, $State) {
           $id = if (Test-Path -LiteralPath $Action.ace.path -PathType Leaf) { Get-FileIdentity $Action.ace.path } else { $null }
           if ($id -and $id.fileId -eq $Action.ace.fileId -and (Test-FileDenyAce $Action.ace.path $Action.ace)) { throw 'The recorded file deny is still there.' }
           $State.fileDenies = @($State.fileDenies | Where-Object { -not ($_.path -ceq $Action.ace.path -and $_.sid -eq $Action.ace.sid) })
+        }
+        'root-attributes' {
+          if ((Test-Path -LiteralPath $SandboxRoot -PathType Container) -and (Test-RootAttributesAce $Action.ace)) { throw 'The recorded root-attributes ACE is still there.' }
+          $State.rootAces = @($State.rootAces | Where-Object { -not ($_.path -eq $Action.ace.path -and $_.sid -eq $Action.ace.sid) })
         }
         'folder' { if (Test-Path -LiteralPath $Action.target) { throw "$($Action.target) still exists." }; $State.folders = @($State.folders | Where-Object { $_ -ne $Action.target }) }
         'credential' { if (Test-Path -LiteralPath $CredentialFile) { throw 'The credential still exists.' }; $State.credentialFile = $null }
@@ -884,9 +928,10 @@ if (-not $WhatIfPreference -and -not $inventory.elevated -and @($result.actions 
   Stop-Setup 'This plan creates or deletes accounts: run it from an elevated PowerShell. Nothing was changed.'
 }
 
-$state = if ($inventory.state) { $inventory.state } else { [pscustomobject][ordered]@{ schema = 2; computer = $Computer; account = $null; group = $null; denyAces = @(); fileDenies = @(); folders = @(); credentialFile = $null; pending = $null } }
-# A journal written before Step 1D.2F has no file denies.
+$state = if ($inventory.state) { $inventory.state } else { [pscustomobject][ordered]@{ schema = 2; computer = $Computer; account = $null; group = $null; denyAces = @(); fileDenies = @(); rootAces = @(); folders = @(); credentialFile = $null; pending = $null } }
+# A journal written before Step 1D.2F has no file denies, one before the Step 1D.2G fix no root ACEs.
 if (-not ($state.PSObject.Properties.Name -contains 'fileDenies')) { $state | Add-Member -NotePropertyName fileDenies -NotePropertyValue @() }
+if (-not ($state.PSObject.Properties.Name -contains 'rootAces')) { $state | Add-Member -NotePropertyName rootAces -NotePropertyValue @() }
 foreach ($action in $result.actions) {
   if ($PSCmdlet.ShouldProcess($action.target, $action.description)) {
     $nonce = if ($action.kind -in 'create-group', 'create-user') { New-Nonce } else { $null }
@@ -900,7 +945,7 @@ foreach ($action in $result.actions) {
     Save-State $state
   }
 }
-if (-not $WhatIfPreference -and $Mode -eq 'remove' -and -not $state.account -and -not $state.group -and @($state.denyAces).Count -eq 0 -and @($state.fileDenies).Count -eq 0 -and @($state.folders).Count -eq 0 -and -not $state.credentialFile -and -not $state.pending) {
+if (-not $WhatIfPreference -and $Mode -eq 'remove' -and -not $state.account -and -not $state.group -and @($state.denyAces).Count -eq 0 -and @($state.fileDenies).Count -eq 0 -and @($state.rootAces).Count -eq 0 -and @($state.folders).Count -eq 0 -and -not $state.credentialFile -and -not $state.pending) {
   Remove-Item -LiteralPath $StateFile -Force
 }
 exit 0

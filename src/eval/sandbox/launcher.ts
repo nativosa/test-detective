@@ -62,8 +62,22 @@ export function encodeHeader(header: Stage2Header): string {
 }
 
 /**
+ * CreateProcessWithLogonW takes at most 1024 characters of command line ("The parameter is
+ * incorrect" otherwise, as the second real account check showed for an 8,859-character probe launch).
+ * One character is kept for the terminator; anything longer is refused before a process starts.
+ */
+export const MAX_LOGON_COMMAND_LINE = 1023;
+
+/** The command line launch-as.ps1's ProcessStartInfo hands to CreateProcessWithLogonW: "<node>" "<stage2>" <header>. */
+export function effectiveCommandLine(request: LaunchRequest): string {
+  return `"${request.node}" "${path.win32.join(request.runtime, 'bin', 'stage2.mjs')}" ${request.header}`;
+}
+
+/**
  * The exact process the host starts: Windows PowerShell running launch-as.ps1, with a minimal
  * environment (no credentials, no inherited Claude or API variables) plus TD_LAUNCH_REQUEST.
+ * Refuses a request whose effective command line would exceed MAX_LOGON_COMMAND_LINE: large inputs
+ * (the probe plan) go over stdin instead.
  */
 export function buildLaunch(config: SandboxConfig, host: LaunchHost, header: Stage2Header, cwd: string): LaunchCommand {
   if (!NAME_PATTERN.test(config.account)) throw new Error(`Invalid account name ${config.account}.`);
@@ -78,6 +92,8 @@ export function buildLaunch(config: SandboxConfig, host: LaunchHost, header: Sta
     cwd: path.win32.resolve(cwd),
     header: encodeHeader(header),
   };
+  const length = effectiveCommandLine(request).length;
+  if (length > MAX_LOGON_COMMAND_LINE) throw new Error(`The evaluation process's command line would be ${length} characters; CreateProcessWithLogonW takes at most ${MAX_LOGON_COMMAND_LINE}. Send large inputs over stdin.`);
   const powershell = path.win32.join(host.systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const keep: Record<string, string> = {
     SystemRoot: host.systemRoot,

@@ -196,6 +196,23 @@ export function probePayload(attempts: Attempt[], forbidden: string[]): string {
   return Buffer.from(JSON.stringify({ attempts: attempts.map(({ id, op, path: p }) => ({ id, op, path: p })), forbidden }), 'utf8').toString('base64');
 }
 
+/** The largest stdin plan probe.mjs accepts (bytes, base64 line included); anything longer is refused, never cut. */
+export const MAX_PROBE_PLAN_BYTES = 1_000_000;
+
+/**
+ * The plan for probe.mjs over stdin (`probe.mjs -`), for the account check: CreateProcessWithLogonW
+ * takes at most 1024 characters of command line, far less than a full plan. One base64 line of
+ * `{ schema: 1, count, sha256, attempts, forbidden }`, where sha256 covers exactly the JSON of
+ * `{ attempts, forbidden }`, so the probe refuses a truncated, reordered or altered plan.
+ */
+export function probePlan(attempts: Attempt[], forbidden: string[]): string {
+  const body = { attempts: attempts.map(({ id, op, path: p }) => ({ id, op, path: p })), forbidden };
+  const sealed = { schema: 1, count: body.attempts.length, sha256: sha256(Buffer.from(JSON.stringify(body), 'utf8')), ...body };
+  const line = `${Buffer.from(JSON.stringify(sealed), 'utf8').toString('base64')}\n`;
+  if (Buffer.byteLength(line) > MAX_PROBE_PLAN_BYTES) throw new Error(`The probe plan is ${Buffer.byteLength(line)} bytes, more than ${MAX_PROBE_PLAN_BYTES}.`);
+  return line;
+}
+
 export type Expectations = {
   account: string;
   developer: { username: string; home: string; sid: string | null };

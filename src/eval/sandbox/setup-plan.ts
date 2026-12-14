@@ -121,6 +121,19 @@ export type SiblingScan = z.infer<typeof SiblingScan>;
 
 export const DenyAceRecord = z.strictObject({ path: z.string(), sid: z.string(), rights: z.number().int(), inheritance: z.number().int(), propagation: z.number().int() });
 export type DenyAceRecord = z.infer<typeof DenyAceRecord>;
+/**
+ * ReadAttributes + Synchronize: what the evaluation account needs on the sandbox root itself so Node can
+ * resolve paths below it (its realpath lstat()s every component; Windows grants no implied read of
+ * attributes to a direct child of a volume root). No listing, data, writing or deleting.
+ */
+export const ROOT_ATTRIBUTES = 0x100080;
+/** The root-attributes Allow ACE setup adds on the sandbox root (Step 1D.2G fix): the group, ROOT_ATTRIBUTES, no inheritance. */
+export const RootAceRecord = z.strictObject({ ...DenyAceRecord.shape });
+export type RootAceRecord = z.infer<typeof RootAceRecord>;
+/** Whether an ACE is exactly the root-attributes ACE for `groupSid`. */
+export const isRootAttributesAce = (a: Ace, groupSid: string | null): boolean =>
+  groupSid !== null && a.type === 'Allow' && !a.inherited && a.sid === groupSid && a.rights === ROOT_ATTRIBUTES && a.inheritance === 0 && a.propagation === 0;
+
 /** A targeted deny on one protected file (Step 1D.2F): no inheritance, bound to the file's identity (volume serial and file index). */
 export const FileDenyRecord = z.strictObject({ ...DenyAceRecord.shape, fileId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{16}$/) });
 export type FileDenyRecord = z.infer<typeof FileDenyRecord>;
@@ -176,8 +189,10 @@ export const ACTION_KINDS = [
   'add-deny-ace',
   'add-file-deny',
   'create-folder',
+  'add-root-attributes',
   'remove-deny-ace',
   'remove-file-deny',
+  'remove-root-attributes',
   'remove-folder',
   'remove-profile',
   'remove-user',
@@ -206,6 +221,8 @@ export const SetupState = z.strictObject({
   denyAces: z.array(DenyAceRecord),
   /** Added in Step 1D.2F; a journal written before it has none. */
   fileDenies: z.array(FileDenyRecord).default([]),
+  /** Added in the Step 1D.2G fix; a journal written before it has none. */
+  rootAces: z.array(RootAceRecord).default([]),
   folders: z.array(z.string()),
   credentialFile: z.string().nullable(),
   pending: PendingOperation.nullable(),
@@ -414,13 +431,17 @@ const hasExactAce = (target: PathInventory, record: DenyAceRecord) =>
  * group's ReadAndExecute, nothing else, and a trusted owner. A folder that doesn't match was not
  * created (or was changed) and is never treated as configured or private.
  */
-export function folderMatches(inv: Inventory, folder: PathInventory, grantGroupRead: boolean, groupSid: string | null = inv.group.sid): boolean {
+export function folderMatches(inv: Inventory, folder: PathInventory, grantGroupRead: boolean, groupSid: string | null = inv.group.sid, rootAttributes: 'forbidden' | 'allowed' | 'required' = 'forbidden'): boolean {
   if (!folder.exists || folder.protected !== true) return false;
   if (folder.ownerSid === null || ![SYSTEM_SID, ADMINISTRATORS_SID, inv.developer.sid].includes(folder.ownerSid)) return false;
   const full = [SYSTEM_SID, ADMINISTRATORS_SID, inv.developer.sid];
   const isFull = (a: Ace) => a.type === 'Allow' && !a.inherited && full.includes(a.sid) && (a.rights & RIGHTS.FULL_CONTROL) === RIGHTS.FULL_CONTROL && a.inheritance === 3 && a.propagation === 0;
   const isGroupRead = (a: Ace) => grantGroupRead && groupSid !== null && a.type === 'Allow' && !a.inherited && a.sid === groupSid && grantsRead(a.rights) && !grantsWrite(a.rights) && a.inheritance === 3 && a.propagation === 0;
-  if (!folder.aces.every((a) => isFull(a) || isGroupRead(a))) return false;
+  // The sandbox root may (or, once applied, must) carry exactly one root-attributes ACE, nothing broader.
+  const isRootAttr = (a: Ace) => rootAttributes !== 'forbidden' && isRootAttributesAce(a, groupSid);
+  if (!folder.aces.every((a) => isFull(a) || isGroupRead(a) || isRootAttr(a))) return false;
+  if (folder.aces.filter(isRootAttr).length > 1) return false;
+  if (rootAttributes === 'required' && !folder.aces.some(isRootAttr)) return false;
   if (!full.every((sid) => folder.aces.some((a) => isFull(a) && a.sid === sid))) return false;
   return !grantGroupRead || folder.aces.some(isGroupRead);
 }
@@ -451,7 +472,7 @@ export type Action = {
   pendingKind?: ActionKind;
   nonce?: string;
   /** forget-record: which record of an object that no longer exists is cleared. */
-  record?: 'account' | 'group' | 'deny-ace' | 'file-deny' | 'folder' | 'credential';
+  record?: 'account' | 'group' | 'deny-ace' | 'file-deny' | 'root-attributes' | 'folder' | 'credential';
 };
 
 export type Finding = { level: 'info' | 'warning' | 'blocker'; topic: string; message: string };
@@ -554,6 +575,19 @@ export function resolvePending(inv: Inventory, mode: Plan['mode']): { action: Ac
         action: { ...base, resolution: 'adopt', ace: record, description: `Record the deny ACE for SID ${groupSid} on the file ${pending.target} (file identity ${f.fileId}), added by the interrupted run.` },
         findings,
         state: { ...next, fileDenies: [...next.fileDenies, record] },
+      };
+    }
+    case 'add-root-attributes': {
+      const groupSid = state.group?.sid;
+      if (!groupSid) return discard('no group was recorded, so no root-attributes ACE can have been added');
+      if (pending.target.toLowerCase() !== inv.config.root.toLowerCase()) return block(`The interrupted root-attributes ACE was for ${pending.target}; pass the same -SandboxRoot.`);
+      if (!inv.sandbox.root.exists || !inv.sandbox.root.aces.some((a) => isRootAttributesAce(a, groupSid))) return discard(`the exact root-attributes ACE is not on ${inv.config.root}`);
+      if (state.rootAces.some((r) => r.path.toLowerCase() === inv.config.root.toLowerCase())) return discard('the root-attributes ACE is already recorded');
+      const record: RootAceRecord = { path: inv.config.root, sid: groupSid, rights: ROOT_ATTRIBUTES, inheritance: 0, propagation: 0 };
+      return {
+        action: { ...base, resolution: 'adopt', ace: record, description: `Record the root-attributes ACE for SID ${groupSid} on ${inv.config.root}, added by the interrupted run.` },
+        findings,
+        state: { ...next, rootAces: [...next.rootAces, record] },
       };
     }
     case 'create-folder': {
@@ -1080,7 +1114,7 @@ export function planSetup(inv: Inventory): Plan {
     if (folder.exists) {
       if (!state?.folders.some((f) => f.toLowerCase() === folder.path.toLowerCase())) {
         findings.push({ level: 'blocker', topic: 'sandbox', message: `${folder.path} already exists and was not created by this script. Not taking it over.` });
-      } else if (!folderMatches(inv, folder, grantGroupRead)) {
+      } else if (!folderMatches(inv, folder, grantGroupRead, inv.group.sid, i === 0 ? 'allowed' : 'forbidden')) {
         findings.push({ level: 'blocker', topic: 'sandbox', message: `${folder.path} was created by this script but its ACL is no longer exactly the planned one; check it by hand or run -Remove.` });
       }
       return;
@@ -1093,6 +1127,25 @@ export function planSetup(inv: Inventory): Plan {
       requiresElevation: false,
     });
   });
+
+  // The root-attributes ACE on the sandbox root (Step 1D.2G fix): exactly one, recorded, or planned.
+  const rootFolder = inv.sandbox.root;
+  const rootRecorded = state?.rootAces.find((r) => r.path.toLowerCase() === config.root.toLowerCase()) ?? null;
+  const rootAce = rootFolder.exists ? rootFolder.aces.find((a) => isRootAttributesAce(a, groupSid)) : undefined;
+  if (rootAce) {
+    if (rootRecorded && rootRecorded.sid === groupSid) findings.push({ level: 'info', topic: 'sandbox', message: `${config.root} carries the recorded root-attributes ACE for ${fq(config.group)}.` });
+    else findings.push({ level: 'blocker', topic: 'sandbox', message: `${config.root} carries a root-attributes ACE for ${fq(config.group)} that this script did not record; check it by hand.` });
+  } else if (rootRecorded) {
+    findings.push({ level: 'blocker', topic: 'sandbox', message: `The root-attributes ACE recorded for ${config.root} is gone; run -Remove to clear the record, then apply again.` });
+  } else {
+    actions.push({
+      kind: 'add-root-attributes',
+      target: config.root,
+      group: groupRef,
+      description: `Allow ${fq(config.group)} only ReadAttributes and Synchronize (0x100080) on the folder ${config.root} itself, without inheritance, so Node can resolve paths below it. No listing, reading, writing or deleting; ${config.root}\\runtime and ${config.root}\\work keep their ACLs.`,
+      requiresElevation: false,
+    });
+  }
 
   findings.push(...aclFindings(inv, id, denyPresent && groupSid !== null));
   if (actions.some((a) => a.requiresElevation) && !inv.elevated) {
@@ -1153,6 +1206,20 @@ export function planRemoval(inv: Inventory): Plan {
     }
     if (exact) actions.push({ kind: 'remove-file-deny', target: record.path, ace: record, description: `Remove exactly the Deny ACE this script added to the file ${record.path} (SID ${record.sid}, file identity ${record.fileId}); every other ACE stays.`, requiresElevation: false });
     else forget('the ACE is already gone');
+  }
+
+  // The root-attributes ACE: removed only while exactly the recorded ACE is there, before the folders go.
+  for (const record of state.rootAces) {
+    const root = inv.sandbox.root;
+    if (record.path.toLowerCase() !== root.path.toLowerCase()) {
+      findings.push({ level: 'blocker', topic: 'sandbox', message: `The root-attributes ACE is recorded on ${record.path}, not on this run's sandbox root ${root.path}; pass the same -SandboxRoot.` });
+      continue;
+    }
+    if (root.exists && root.aces.some((a) => isRootAttributesAce(a, record.sid))) {
+      actions.push({ kind: 'remove-root-attributes', target: record.path, ace: record, description: `Remove exactly the root-attributes ACE this script added on ${record.path} (SID ${record.sid}); every other ACE stays.`, requiresElevation: false });
+    } else {
+      actions.push({ kind: 'forget-record', record: 'root-attributes', target: record.path, ace: record, description: `Clear the record of the root-attributes ACE on ${record.path} (SID ${record.sid}), which is already gone.`, requiresElevation: false });
+    }
   }
 
   const folderInv = sandboxFolders(inv).map(([f]) => f);
@@ -1258,8 +1325,11 @@ export function verifySetup(inv: Inventory): VerifyReport {
   add('acl-scan', other.length === 0, other.length === 0 ? 'private roots private, no explicit allows or evaluation-owned items under the deny root, scan complete' : other.map((b) => b.message).join(' | '));
 
   for (const [folder, grant] of sandboxFolders(inv)) {
-    const ok = folderMatches(inv, folder, grant);
-    add(`folder:${path.win32.basename(folder.path)}`, ok, `${folder.path}: ${folder.exists ? `${folder.protected ? 'protected' : 'inherits'}, ${folder.aces.length} ACEs, ${ok ? 'exactly as planned' : 'NOT as planned'}` : 'missing'}`);
+    // The sandbox root must carry exactly the recorded root-attributes ACE; the others none.
+    const isRoot = folder === inv.sandbox.root;
+    const recorded = !isRoot || (inv.state?.rootAces.some((r) => r.path.toLowerCase() === folder.path.toLowerCase() && r.sid === group.sid) ?? false);
+    const ok = folderMatches(inv, folder, grant, group.sid, isRoot ? 'required' : 'forbidden') && recorded;
+    add(`folder:${path.win32.basename(folder.path)}`, ok, `${folder.path}: ${folder.exists ? `${folder.protected ? 'protected' : 'inherits'}, ${folder.aces.length} ACEs, ${ok ? 'exactly as planned' : 'NOT as planned'}${isRoot ? (recorded ? '' : ' (root-attributes ACE not recorded)') : ''}` : 'missing'}`);
   }
   const runtime = runtimeAclProblems(inv.sandbox.runtimeScan, id);
   add('runtime-acl', runtime.length === 0, runtime.length === 0 ? `${inv.sandbox.runtimeScan.scanned} items: inherited group read only, no write, trusted owners` : runtime.join(' | '));

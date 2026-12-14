@@ -5,7 +5,7 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ShortPathLookup } from '../workspace.ts';
-import { duplicateIds, evaluateCheck, observedToken, parseProbeOutput, prepareCheck, probePayload } from './check.ts';
+import { duplicateIds, evaluateCheck, observedToken, parseProbeOutput, prepareCheck, probePayload, probePlan } from './check.ts';
 import type { CheckItem, CheckReport, CheckSetup, ProbeReport, TeardownReport } from './check.ts';
 import { denyRootFor, REPO_ROOT, RUNTIME_SCRIPTS_DIR, runtimeDir, shadowInventoryFile, shadowPendingFile, stateDir, tokenFile, workDir } from './config.ts';
 import type { SandboxConfig } from './config.ts';
@@ -71,8 +71,8 @@ export type AccountCheckSeams = {
   grantWorkspace?: (workspace: string) => Promise<void>;
   /** The other attempts' setup (default accountCheckSetup over the repo, TEMP and profile). */
   checkSetup?: (workspace: string) => CheckSetup;
-  /** Runs probe.mjs or teardown.mjs as the evaluation account and returns its stdout. */
-  runScript?: (script: 'probe.mjs' | 'teardown.mjs', args: string[], workspace: string) => Promise<string>;
+  /** Runs probe.mjs or teardown.mjs as the evaluation account with `stdin` ('' for none) and returns its stdout. */
+  runScript?: (script: 'probe.mjs' | 'teardown.mjs', args: string[], workspace: string, stdin: string) => Promise<string>;
   committedHashes?: () => Promise<string[]>;
   clock?: () => Date;
 };
@@ -246,11 +246,14 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
       else await exec(path.join(host.systemRoot, 'System32', 'icacls.exe'), [workspace, '/grant', `${host.computer}\\${config.group}:(OI)(CI)RX`], { windowsHide: true });
       const prepared = await prepareCheck(seams.checkSetup ? seams.checkSetup(workspace) : accountCheckSetup({ repoRoot: REPO_ROOT, temp: tmpdir(), profile: homedir(), runtime, workspace }, options.shortPaths));
       try {
-        const run = async (script: 'probe.mjs' | 'teardown.mjs', args: string[]): Promise<{ stdout: string; diagnostics: string[] }> => {
-          if (seams.runScript) return { stdout: await seams.runScript(script, args, workspace), diagnostics: [] };
+        // `stdin` reaches the script through the relay (after the job confirmation) and stage2 (which passes on the rest of its stdin).
+        const run = async (script: 'probe.mjs' | 'teardown.mjs', args: string[], stdin = ''): Promise<{ stdout: string; diagnostics: string[] }> => {
+          if (seams.runScript) return { stdout: await seams.runScript(script, args, workspace, stdin), diagnostics: [] };
           const launched = launchRestricted(config, host, { target: { kind: 'script', script, args }, env: {}, expect: { account: config.account } }, workspace, { spawn: options.spawn });
           const output = collect(launched.child, 120_000);
-          launched.child.stdin.end();
+          // A launcher that already exited closes the pipe; its failure is reported by the handshake, not here.
+          launched.child.stdin.on('error', () => {});
+          launched.child.stdin.end(stdin);
           await launched.identity;
           const { stdout } = await output;
           // A second, different identity after the handshake: the output can't be trusted (a wrong identity is a BLOCKER).
@@ -268,7 +271,8 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
         const clashes = duplicateIds(attempts);
         if (clashes.length > 0) throw new Error(`Check attempts need unique IDs; duplicated: ${clashes.join(', ')}.`);
         try {
-          const ran = await run('probe.mjs', [probePayload(attempts, [homedir(), developer.username])]);
+          // The plan goes over stdin: a launch as another account takes at most 1024 characters of command line.
+          const ran = await run('probe.mjs', ['-'], probePlan(attempts, [homedir(), developer.username]));
           probe = parseProbeOutput(ran.stdout);
           if (!probe) extra.push(outputItem('probe-output', 'the probe ran but printed no valid report', ran.diagnostics));
         } catch (error) {

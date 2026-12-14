@@ -8,10 +8,13 @@ import { userInfo } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { credentialFile, DEFAULT_SANDBOX, LAUNCHER_SCRIPT, RUNTIME_SCRIPTS_DIR } from '../sandbox/config.ts';
-import { buildLaunch, encodeHeader, hostFromEnv, identityProblems, launchRestricted, parseIdentityLine, RestrictedLaunchError } from '../sandbox/launcher.ts';
+import { prepareCheck, probePlan } from '../sandbox/check.ts';
+import { buildLaunch, effectiveCommandLine, encodeHeader, hostFromEnv, identityProblems, launchRestricted, MAX_LOGON_COMMAND_LINE, parseIdentityLine, RestrictedLaunchError } from '../sandbox/launcher.ts';
+import { accountCheckSetup } from '../sandbox/run-check.ts';
 import type { LaunchHost, SandboxIdentity, SpawnFn, Stage2Header } from '../sandbox/launcher.ts';
 import { tempDir } from './helpers.ts';
 
@@ -287,6 +290,68 @@ describe('runtime scripts run as the developer only where they must refuse or on
       assert.equal(r.code, 0, r.stderr);
       assert.equal((JSON.parse(r.stdout) as { identity: { username: string } }).identity.username, me);
     }
+  });
+
+  /** The account check's real attempt plan (production setup) on disposable folders. */
+  const fullPlan = async (t: TestContext) => {
+    const root = await tempDir(t, 'td-plan-');
+    const paths = { repoRoot: path.join(root, 'GIT', 'repo'), temp: path.join(root, 'temp'), profile: path.join(root, 'profile'), runtime: 'C:\\td-eval\\runtime', workspace: path.join(root, 'ws') };
+    for (const d of [paths.repoRoot, paths.temp, paths.profile, paths.workspace]) await mkdir(d, { recursive: true });
+    const prepared = await prepareCheck(accountCheckSetup(paths, async (p) => p.map(() => null)));
+    t.after(() => prepared.cleanup());
+    return { attempts: prepared.attempts, stdin: probePlan(prepared.attempts, [paths.profile, 'td-private-name']), root };
+  };
+
+  test('probe.mjs "-": the full account-check plan arrives over stdin, every attempt answered once, in order', async (t) => {
+    const plan = await fullPlan(t);
+    assert.ok(plan.attempts.length >= 30, `${plan.attempts.length} attempts`);
+    const r = await runNode([path.join(RUNTIME_SCRIPTS_DIR, 'probe.mjs'), '-'], plan.stdin);
+    assert.equal(r.code, 0, r.stderr);
+    const report = JSON.parse(r.stdout) as { results: { id: string }[] };
+    assert.deepEqual(report.results.map((x) => x.id), plan.attempts.map((a) => a.id));
+  });
+
+  test('probe.mjs "-" refuses a missing, truncated, reordered, altered, malformed or oversized plan: no report, exit 3, no payload or path in the message', async (t) => {
+    const plan = await fullPlan(t);
+    const sealed = JSON.parse(Buffer.from(plan.stdin.trim(), 'base64').toString('utf8')) as { attempts: { id: string; op: string; path: string }[]; count: number; sha256: string; forbidden: string[] };
+    const encode = (value: unknown) => `${Buffer.from(JSON.stringify(value)).toString('base64')}\n`;
+    const cases: [string, string, RegExp][] = [
+      ['missing', '', /empty/],
+      ['truncated', plan.stdin.slice(0, Math.floor(plan.stdin.length / 2)), /not JSON|not one base64 line/],
+      ['two lines', `${plan.stdin}${plan.stdin}`, /not one base64 line/],
+      ['not base64', 'hello world\n', /not one base64 line/],
+      ['count short', encode({ ...sealed, attempts: sealed.attempts.slice(1) }), /incomplete/],
+      ['reordered', encode({ ...sealed, attempts: [...sealed.attempts].reverse() }), /hash mismatch/],
+      ['altered path', encode({ ...sealed, attempts: sealed.attempts.map((a, i) => (i === 0 ? { ...a, path: 'C:\\elsewhere' } : a)) }), /hash mismatch/],
+      ['bad op', encode({ ...sealed, attempts: sealed.attempts.map((a, i) => (i === 0 ? { ...a, op: 'delete' } : a)) }), /malformed attempt/],
+      ['other schema', encode({ ...sealed, schema: 2 }), /not a version 1 plan/],
+      ['oversized', 'QUFB'.repeat(300_000), /too long/],
+    ];
+    for (const [name, input, message] of cases) {
+      const r = await runNode([path.join(RUNTIME_SCRIPTS_DIR, 'probe.mjs'), '-'], input);
+      assert.equal(r.code, 3, name);
+      assert.equal(r.stdout, '', `${name}: no report`);
+      assert.match(r.stderr, /^probe: invalid plan on stdin \(/, name);
+      assert.match(r.stderr, message, name);
+      assert.ok(!r.stderr.includes(plan.root) && !r.stderr.includes('td-private-name') && r.stderr.length < 200, `${name}: no path, name or payload`);
+    }
+  });
+
+  test('the launch command line stays under the CreateProcessWithLogonW limit for the probe ("-") and the teardown; a plan on the command line is refused before anything starts', async (t) => {
+    const plan = await fullPlan(t);
+    const cwd = 'C:\\td-eval\\work\\check-abcdef';
+    const launchOf = (script: 'probe.mjs' | 'teardown.mjs', args: string[]) => buildLaunch(DEFAULT_SANDBOX, HOST, { target: { kind: 'script', script, args }, env: {}, expect: { account: 'td-eval' } }, cwd);
+    for (const [script, args] of [['probe.mjs', ['-']], ['teardown.mjs', ['--account', 'td-eval']]] as const) {
+      const length = effectiveCommandLine(launchOf(script, [...args]).request).length;
+      assert.ok(length <= MAX_LOGON_COMMAND_LINE, `${script}: ${length}`);
+    }
+    // What the failed second check did: the whole plan as an argument.
+    const legacy = Buffer.from(JSON.stringify({ attempts: plan.attempts.map(({ id, op, path: p }) => ({ id, op, path: p })), forbidden: [] })).toString('base64');
+    assert.throws(() => launchOf('probe.mjs', [legacy]), /command line would be \d{4,} characters; CreateProcessWithLogonW takes at most 1023/);
+    assert.equal(MAX_LOGON_COMMAND_LINE, 1023);
+    const script = readFileSync(LAUNCHER_SCRIPT, 'utf8');
+    assert.match(script, /\$commandLineLength = \$expectedNode\.Length \+ 3 \+ \$info\.Arguments\.Length\s+if \(\$commandLineLength -gt 1023\) \{ Stop-Launch [^}]* 90 \}/, 'launch-as.ps1 refuses too, before any logon');
+    assert.ok(script.indexOf('$commandLineLength -gt 1023') < script.indexOf('[TdSandboxRelay]::Run'));
   });
 
   const domain = process.env.USERDOMAIN ?? 'TESTPC';

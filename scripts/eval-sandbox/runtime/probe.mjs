@@ -1,6 +1,7 @@
 // R4b Step 1D: the file-system enforcement probe. Meant to run AS THE EVALUATION ACCOUNT (through
 // stage2.mjs); the host (src/eval/sandbox/check.ts) decides what each outcome means. It attempts
-// each read, list or write from the base64 JSON plan in argv[2] and prints ONE JSON line:
+// each read, list or write from the base64 JSON plan in argv[2] (or, for "-", the sealed plan on
+// stdin: see planFromStdin) and prints ONE JSON line:
 //   { identity, results: [{ id, outcome: "ok" | "error", code?, sha256?, count?, cleaned? }] }
 // The identity includes the token's groups (whoami /groups), which decide what the ACLs grant.
 // It never prints file contents or names: a read reports only the SHA-256 of what it got, a list
@@ -67,8 +68,47 @@ function attempt({ id, op, path: target }) {
   }
 }
 
+/** The largest stdin plan accepted (bytes); check.ts MAX_PROBE_PLAN_BYTES. */
+const MAX_PLAN_BYTES = 1_000_000;
+const OPS = new Set(['read', 'list', 'write']);
+
+/**
+ * The plan from stdin (`probe.mjs -`, as the account check sends it: the command line of a process
+ * started as another account is limited to 1024 characters). One base64 line of
+ * { schema: 1, count, sha256, attempts, forbidden }; sha256 covers exactly JSON({ attempts, forbidden }).
+ * Throws on anything else: too long, not one line, not that shape, a count or hash that doesn't match.
+ */
+function planFromStdin() {
+  const raw = readFileSync(0);
+  if (raw.length === 0) throw new Error('empty');
+  if (raw.length > MAX_PLAN_BYTES) throw new Error('too long');
+  const text = raw.toString('utf8');
+  if (!/^[A-Za-z0-9+/]+={0,2}\r?\n?$/.test(text)) throw new Error('not one base64 line');
+  const sealed = JSON.parse(Buffer.from(text.trim(), 'base64').toString('utf8'));
+  if (!sealed || sealed.schema !== 1 || !Array.isArray(sealed.attempts) || !Array.isArray(sealed.forbidden)) throw new Error('not a version 1 plan');
+  if (!Number.isInteger(sealed.count) || sealed.attempts.length !== sealed.count) throw new Error('incomplete');
+  for (const a of sealed.attempts) {
+    if (!a || typeof a.id !== 'string' || !OPS.has(a.op) || typeof a.path !== 'string' || a.path.length === 0) throw new Error('malformed attempt');
+  }
+  if (!sealed.forbidden.every((s) => typeof s === 'string')) throw new Error('malformed forbidden list');
+  const body = { attempts: sealed.attempts.map(({ id, op, path: p }) => ({ id, op, path: p })), forbidden: sealed.forbidden };
+  if (createHash('sha256').update(JSON.stringify(body)).digest('hex') !== sealed.sha256) throw new Error('hash mismatch');
+  return body;
+}
+
 function main() {
-  const plan = JSON.parse(Buffer.from(process.argv[2] ?? '', 'base64').toString('utf8'));
+  let plan;
+  if (process.argv[2] === '-') {
+    try {
+      plan = planFromStdin();
+    } catch (error) {
+      // No report at all: the host counts a probe without one as INCONCLUSIVE. The reason names no path or payload.
+      process.stderr.write(`probe: invalid plan on stdin (${error instanceof SyntaxError ? 'not JSON' : error.message})\n`);
+      process.exit(3);
+    }
+  } else {
+    plan = JSON.parse(Buffer.from(process.argv[2] ?? '', 'base64').toString('utf8'));
+  }
   const forbidden = (plan.forbidden ?? []).filter((s) => typeof s === 'string' && s.length > 0).map((s) => s.toLowerCase());
   const env = process.env;
   const identity = {

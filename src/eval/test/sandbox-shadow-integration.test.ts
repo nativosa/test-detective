@@ -115,13 +115,15 @@ async function workflow(t: TestContext, options: { before?: unknown; probe?: Fak
   if (before !== null) await writePrivateJson(local, shadowInventoryFile(local, 'before'), before);
   const calls: Workflow['calls'] = [];
   const probe = options.probe ?? {};
-  const runScript: AccountCheckSeams['runScript'] = async (script, args) => {
+  const runScript: AccountCheckSeams['runScript'] = async (script, args, _workspace, stdin) => {
     if (script === 'teardown.mjs') {
       calls.push({ script });
       if (probe.teardown instanceof Error) throw probe.teardown;
       return probe.teardown ?? '{"selected":0,"killed":0,"remaining":0}\n';
     }
-    const raw = Buffer.from(args[0]!, 'base64').toString('utf8');
+    // The account check sends the sealed plan on stdin ("-"), never on the command line.
+    assert.deepEqual(args, ['-']);
+    const raw = Buffer.from(stdin.trim(), 'base64').toString('utf8');
     const payload = JSON.parse(raw) as { attempts: PlannedAttempt[]; forbidden: string[] };
     calls.push({ script, payload, rawPayload: raw });
     clock.now += minutes(4);

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { homedir, userInfo } from 'node:os';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
+import { prepareCheck, probePlan } from '../sandbox/check.ts';
 import { DEFAULT_SANDBOX, RUNTIME_SCRIPTS_DIR } from '../sandbox/config.ts';
 import { buildLaunch, hostFromEnv, parseIdentityLine } from '../sandbox/launcher.ts';
+import { accountCheckSetup } from '../sandbox/run-check.ts';
 
 // R4b Step 1D: the launcher's relay and job object (scripts/eval-sandbox/TdSandboxRelay.cs),
 // compiled exactly as launch-as.ps1 compiles it, under the minimal environment buildLaunch gives
@@ -110,6 +113,24 @@ describe('relay and job object (same-user children only)', { skip: !windows && '
     r.child.kill();
     await r.done;
     assert.ok(await gone(grandchild), 'the grandchild died with the job');
+  });
+
+  test('the real chain relay -> stage2 -> probe "-": the full account-check plan travels over stdin, the command line stays short, every attempt is answered in order', async (t) => {
+    const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64');
+    const root = await mkdtemp(path.join(tmpdir(), 'td-relay-plan-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const paths = { repoRoot: path.join(root, 'GIT', 'repo'), temp: path.join(root, 'temp'), profile: path.join(root, 'profile'), runtime: 'C:\\td-eval\\runtime', workspace: path.join(root, 'ws') };
+    for (const d of [paths.repoRoot, paths.temp, paths.profile, paths.workspace]) await mkdir(d, { recursive: true });
+    const prepared = await prepareCheck(accountCheckSetup(paths, async (p) => p.map(() => null)));
+    t.after(() => prepared.cleanup());
+    const header = { target: { kind: 'script', script: 'probe.mjs', args: ['-'] }, env: {}, expect: { account: me } };
+    assert.ok(b64(header).length < 300, 'the header no longer carries the plan');
+    const r = relay(path.join(RUNTIME_SCRIPTS_DIR, 'stage2.mjs'), b64(header), probePlan(prepared.attempts, [paths.profile]));
+    const { code, stdout, stderr } = await r.done;
+    assert.equal(code, 0, stderr);
+    assert.equal(parseIdentityLine(stderr.split(/\r?\n/).find((l) => l.startsWith('TD-SANDBOX-IDENTITY')) ?? '')?.username, me);
+    const report = JSON.parse(stdout.trim()) as { results: { id: string }[] };
+    assert.deepEqual(report.results.map((x) => x.id), prepared.attempts.map((a) => a.id));
   });
 
   test('the real chain relay -> stage2 -> target: stage2 waits for the confirmation and the target gets the rest of stdin byte for byte', async () => {

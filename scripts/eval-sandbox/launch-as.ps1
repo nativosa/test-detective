@@ -74,6 +74,10 @@ $info = New-Object System.Diagnostics.ProcessStartInfo
 $info.FileName = $expectedNode
 # Both parts were validated above: a path without quotes and a base64 string.
 $info.Arguments = "`"$stage2`" $($request.header)"
+# CreateProcessWithLogonW takes at most 1024 characters of command line, which .NET builds as
+# "<FileName>" <Arguments>; refuse here too (launcher.ts MAX_LOGON_COMMAND_LINE), before any logon.
+$commandLineLength = $expectedNode.Length + 3 + $info.Arguments.Length
+if ($commandLineLength -gt 1023) { Stop-Launch "The command line would be $commandLineLength characters; at most 1023 are accepted. Large inputs go over stdin." 90 }
 $info.WorkingDirectory = $request.cwd
 $info.UserName = $request.account
 $info.Domain = $computer
