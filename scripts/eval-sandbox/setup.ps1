@@ -596,7 +596,9 @@ function Save-State($State) {
   if (-not (Test-Path -LiteralPath $SecretDir -PathType Container)) { New-Item -ItemType Directory -Path $SecretDir | Out-Null }
   $tmp = "$StateFile.tmp"
   [System.IO.File]::WriteAllText($tmp, ($State | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
-  if (Test-Path -LiteralPath $StateFile -PathType Leaf) { [System.IO.File]::Replace($tmp, $StateFile, $null) } else { [System.IO.File]::Move($tmp, $StateFile) }
+  # [NullString]::Value, not $null: Windows PowerShell 5.1 passes $null to a .NET string parameter as
+  # "", which File.Replace rejects as a backup path ("The path is not of a legal form").
+  if (Test-Path -LiteralPath $StateFile -PathType Leaf) { [System.IO.File]::Replace($tmp, $StateFile, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $StateFile) }
 }
 
 function New-RandomPassword {

@@ -372,6 +372,26 @@ describe('I1: interrupted runs are reconciled from the journal (before and after
     }))).join(), /password is lost/);
   });
 
+  test('the first real -Apply\'s interrupted state (group created, its confirmation never saved): adopted by SID and nonce, never created twice; a rollback would delete only that group', () => {
+    const NONCE = '7628ff';
+    const SID = 'S-1-5-21-1-2-3-1004';
+    const real = (edit: (inv: Inventory) => void = () => {}) => at('create-group', `${PC}\\td-eval-sandbox`, NONCE, (inv) => {
+      inv.group = { name: 'td-eval-sandbox', exists: true, sid: SID, description: markerFor(NONCE), memberships: [], enabled: null, profilePath: null };
+      edit(inv);
+    });
+    const plan = planSetup(real());
+    assert.equal(plan.blocked, false, JSON.stringify(blockers(plan)));
+    assert.deepEqual([plan.actions[0]!.kind, plan.actions[0]!.resolution, plan.actions[0]!.sid, plan.actions[0]!.nonce], ['resolve-pending', 'adopt', SID, NONCE]);
+    assert.ok(!kinds(plan).includes('create-group'), 'no second group');
+    assert.deepEqual(kinds(plan).slice(1), ['create-user', 'add-member', 'add-member', 'add-deny-ace', ...PFILES.map(() => 'add-file-deny'), 'create-folder', 'create-folder', 'create-folder']);
+    assert.ok(plan.actions.every((a) => !/^remove-/.test(a.kind)), 'Apply never deletes anything');
+    assert.equal(plan.actions.find((a) => a.kind === 'add-member' && a.group !== USERS_SID)!.group, SID, 'the account joins the adopted group by its SID');
+    // Another nonce, or the right nonce under another SID once recorded: not adopted.
+    assert.match(blockers(planSetup(real((inv) => (inv.group.description = markerFor('ffffff'))))).join(), /does not carry the interrupted operation's marker/);
+    const removal = planRemoval(real());
+    assert.deepEqual(removal.actions.map((a) => [a.kind, a.sid ?? null]), [['resolve-pending', SID], ['remove-group', SID]], 'Remove deletes exactly the adopted group and nothing unrecorded');
+  });
+
   test('add-member: always re-planned from the observed memberships', () => {
     const plan = planSetup(at('add-member', 'TESTPC\\td-eval', null, (inv) => {
       groupRecorded(inv);
@@ -969,7 +989,8 @@ describe('setup.ps1 never changes anything without -Apply/-Remove and the review
   });
 
   test('state writes are atomic, folders are created with their ACL in one call, application files have fixed paths', () => {
-    assert.match(script, /WriteAllText\(\$tmp, .*\[System\.IO\.File\]::Replace\(\$tmp, \$StateFile, \$null\)/s);
+    assert.match(script, /WriteAllText\(\$tmp, .*\[System\.IO\.File\]::Replace\(\$tmp, \$StateFile, \[NullString\]::Value\)/s);
+    assert.doesNotMatch(script, /::Replace\([^)]*\$null\)/, 'never $null for a .NET string parameter (Windows PowerShell 5.1 passes "")');
     assert.match(script, /\[System\.IO\.Directory\]::CreateDirectory\(\$Action\.target, \(New-FolderSecurity/);
     assert.doesNotMatch(script, /New-Item -ItemType Directory -Path \$Action\.target/);
     assert.doesNotMatch(script, /\[string\]\$(CredentialFile|StateFile|TokenFile)/, 'no parameter can redirect a write');
@@ -1436,5 +1457,111 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.equal(linked.code, 1);
     assert.match(linked.stderr, /is a link; refusing/);
     assert.deepEqual(await readdir(elsewhere), []);
+  });
+
+  /**
+   * Runs setup.ps1's own Save-State (its source extracted from the script, not a copy) in Windows
+   * PowerShell 5.1 against a disposable journal, with the main loop's pending/confirm statements.
+   * Each save prints one `TD-SAVE` line: the label, the journal text and whether a .tmp is left.
+   */
+  async function runJournal(t: { after: (fn: () => Promise<void>) => void }, steps: string, edit: (fn: string) => string = (fn) => fn, prepare: (dir: string) => Promise<void> = async () => {}) {
+    const dir = await mkdtemp(path.join(tmpdir(), 'td-journal-test-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = readFileSync(SETUP_SCRIPT, 'utf8');
+    const fn = /^function Save-State\(\$State\) \{[\s\S]*?\r?\n\}/m.exec(source);
+    assert.ok(fn, 'Save-State found in setup.ps1');
+    const secret = path.join(dir, 'test-detective');
+    await prepare(secret);
+    const harness = [
+      'Set-StrictMode -Version 3.0',
+      "$ErrorActionPreference = 'Stop'",
+      `$SecretDir = '${secret}'`,
+      "$StateFile = Join-Path $SecretDir 'eval-sandbox-state.json'",
+      edit(fn[0]),
+      "function Snap([string]$Label) { Write-Output ('TD-SAVE ' + (ConvertTo-Json -Compress @{ label = $Label; journal = [System.IO.File]::ReadAllText($StateFile); tmp = (Test-Path -LiteralPath \"$StateFile.tmp\") })) }",
+      "Write-Output ('TD-PS ' + $PSVersionTable.PSVersion.Major)",
+      steps,
+    ].join('\r\n');
+    const file = path.join(dir, 'harness.ps1');
+    await writeFile(file, harness);
+    let stdout = '';
+    let stderr = '';
+    let code = 0;
+    try {
+      ({ stdout, stderr } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { windowsHide: true, timeout: 120_000 }));
+    } catch (error) {
+      ({ stdout, stderr, code } = error as { stdout: string; stderr: string; code: number });
+    }
+    const saves = stdout.split(/\r?\n/).filter((l) => l.startsWith('TD-SAVE ')).map((l) => JSON.parse(l.slice(8)) as { label: string; journal: string; tmp: boolean });
+    return { code, stdout, stderr, saves, secret, ps: /TD-PS (\d+)/.exec(stdout)?.[1] };
+  }
+  // The main loop's statements: journal the intent, change, confirm (setup.ps1 "# Main").
+  const NEW_STATE = "$state = [pscustomobject][ordered]@{ schema = 2; computer = 'TESTPC'; account = $null; group = $null; denyAces = @(); fileDenies = @(); folders = @(); credentialFile = $null; pending = $null }";
+  const step = (n: number, kind: string, target: string, change: string) =>
+    [`$state.pending = [ordered]@{ kind = '${kind}'; target = '${target}'; nonce = ${kind === 'create-group' ? "'a1b2c3'" : '$null'}; startedAt = '2026-12-14T00:00:0${n}.000Z' }`, 'Save-State $state', `Snap 'pending-${n}'`, change, '$state.pending = $null', 'Save-State $state', `Snap 'confirmed-${n}'`].join('\r\n');
+  const FIVE_STEPS = [
+    NEW_STATE,
+    step(1, 'create-group', 'TESTPC\\td-eval-sandbox', "$state.group = [ordered]@{ name = 'td-eval-sandbox'; sid = 'S-1-5-21-1-2-3-1004'; nonce = 'a1b2c3' }"),
+    step(2, 'add-deny-ace', 'C:\\GIT\\test-detective', "$state.denyAces += , ([ordered]@{ path = 'C:\\GIT\\test-detective'; sid = 'S-1-5-21-1-2-3-1004'; rights = 0x1f01ff; inheritance = 3; propagation = 0 })"),
+    step(3, 'add-file-deny', 'C:\\GIT\\alpha\\.env.local', "$state.fileDenies += , ([ordered]@{ path = 'C:\\GIT\\alpha\\.env.local'; sid = 'S-1-5-21-1-2-3-1004'; rights = 0x1f01ff; inheritance = 0; propagation = 0; fileId = '0000abcd-0000000000000001' })"),
+    step(4, 'create-folder', 'C:\\td-eval', "$state.folders += , 'C:\\td-eval'"),
+    step(5, 'create-folder', 'C:\\td-eval\\runtime', "$state.folders += , 'C:\\td-eval\\runtime'"),
+  ].join('\r\n');
+
+  test('Save-State (the script\'s own function, Windows PowerShell 5.1): creates the journal with Move, then replaces it atomically again and again; valid JSON and the right pending/confirmed state after every save, no .tmp left', async (t) => {
+    const r = await runJournal(t, FIVE_STEPS);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.ps, '5', 'Windows PowerShell 5.1, where $null reaches .NET as ""');
+    assert.deepEqual(r.saves.map((s) => s.label), [1, 2, 3, 4, 5].flatMap((n) => [`pending-${n}`, `confirmed-${n}`]), 'one initial Move and nine replacements');
+    for (const [i, save] of r.saves.entries()) {
+      const journal = SetupStateSchema.parse(JSON.parse(save.journal));
+      assert.equal(save.tmp, false, `${save.label}: no .tmp left after a successful save`);
+      const n = Math.floor(i / 2) + 1;
+      if (save.label.startsWith('pending')) assert.equal(journal.pending?.startedAt, `2026-12-14T00:00:0${n}.000Z`, `${save.label}: the intent is on disk before the change`);
+      else assert.equal(journal.pending, null, `${save.label}: confirmed`);
+    }
+    const last = SetupStateSchema.parse(JSON.parse(r.saves.at(-1)!.journal));
+    assert.deepEqual([last.group?.sid, last.denyAces.length, last.fileDenies.map((f) => f.fileId), last.folders], ['S-1-5-21-1-2-3-1004', 1, ['0000abcd-0000000000000001'], ['C:\\td-eval', 'C:\\td-eval\\runtime']]);
+    assert.deepEqual((await readdir(r.secret)).sort(), ['eval-sandbox-state.json']);
+  });
+
+  test('Save-State control: the pre-fix call ($null as the backup path) fails exactly where the first real -Apply failed, leaving the pending journal and a .tmp', async (t) => {
+    const fixed = 'Replace($tmp, $StateFile, [NullString]::Value)';
+    const r = await runJournal(t, FIVE_STEPS, (fn) => {
+      assert.ok(fn.includes(fixed), 'the fixed call is in Save-State');
+      return fn.replace(fixed, 'Replace($tmp, $StateFile, $null)');
+    });
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /The path is not of a legal form/);
+    assert.deepEqual(r.saves.map((s) => s.label), ['pending-1'], 'the first save (Move) worked; the first replacement threw');
+    assert.equal(SetupStateSchema.parse(JSON.parse(r.saves[0]!.journal)).pending?.kind, 'create-group');
+    assert.deepEqual((await readdir(r.secret)).sort(), ['eval-sandbox-state.json', 'eval-sandbox-state.json.tmp']);
+  });
+
+  test('Save-State recovery: from the failed run\'s files (pending create-group journal plus a stale .tmp), the next saves replace both cleanly', async (t) => {
+    // The shape the failed -Apply left on disk: the journal with the pending intent, the .tmp with the unconfirmed next state.
+    const pendingJournal = JSON.stringify({ schema: 2, computer: 'TESTPC', account: null, group: null, denyAces: [], fileDenies: [], folders: [], credentialFile: null, pending: { kind: 'create-group', target: 'TESTPC\\td-eval-sandbox', nonce: '7628ff', startedAt: '2026-12-14T18:03:57.6829581Z' } }, null, 4).replace(/\n/g, '\r\n');
+    const stale = JSON.stringify({ schema: 2, computer: 'TESTPC', group: { name: 'td-eval-sandbox', sid: 'S-1-5-21-1-2-3-1004', nonce: '7628ff' }, pending: null });
+    const steps = [
+      // As setup.ps1 loads the journal and resolves the pending create-group by adoption (Resolve-Pending), then confirms.
+      '$state = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json',
+      "$state.group = [ordered]@{ name = 'td-eval-sandbox'; sid = 'S-1-5-21-1-2-3-1004'; nonce = '7628ff' }",
+      '$state.pending = $null',
+      'Save-State $state',
+      "Snap 'adopted'",
+      step(2, 'create-user', 'TESTPC\\td-eval', "$state.account = [ordered]@{ name = 'td-eval'; sid = 'S-1-5-21-1-2-3-1005'; nonce = 'b2c3d4' }"),
+    ].join('\r\n');
+    const r = await runJournal(t, steps, undefined, async (secret) => {
+      await mkdir(secret, { recursive: true });
+      await writeFile(path.join(secret, 'eval-sandbox-state.json'), pendingJournal);
+      await writeFile(path.join(secret, 'eval-sandbox-state.json.tmp'), stale);
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(r.saves.map((s) => s.label), ['adopted', 'pending-2', 'confirmed-2']);
+    const adopted = SetupStateSchema.parse(JSON.parse(r.saves[0]!.journal));
+    assert.deepEqual([adopted.group, adopted.pending], [{ name: 'td-eval-sandbox', sid: 'S-1-5-21-1-2-3-1004', nonce: '7628ff' }, null]);
+    assert.ok(r.saves.every((s) => !s.tmp), 'the stale .tmp is overwritten and consumed by the first save');
+    assert.equal(SetupStateSchema.parse(JSON.parse(r.saves[2]!.journal)).account?.sid, 'S-1-5-21-1-2-3-1005');
+    assert.deepEqual((await readdir(r.secret)).sort(), ['eval-sandbox-state.json']);
   });
 });
