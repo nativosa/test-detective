@@ -151,7 +151,17 @@ export const ProtectedFile = z.strictObject({
 export type ProtectedFile = z.infer<typeof ProtectedFile>;
 
 /** The developer's private list (fixed name in %LOCALAPPDATA%\test-detective, never in the repository). */
-export const ProtectedFilesList = z.strictObject({ schema: z.literal(1), files: z.array(z.string()).min(1) });
+/**
+ * A file the developer reviewed and declared not sensitive, so the name-based `sensitive-files`
+ * check accepts it: one exact path, bound to the file's identity and the SHA-256 of its contents at
+ * review time. It grants no permission; a replaced or modified file loses the clearance.
+ */
+export const ReviewedFileEntry = z.strictObject({ path: z.string(), fileId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{16}$/), sha256: z.string().regex(/^[0-9a-f]{64}$/) });
+export type ReviewedFileEntry = z.infer<typeof ReviewedFileEntry>;
+export const ProtectedFilesList = z.strictObject({ schema: z.literal(1), files: z.array(z.string()).min(1), reviewed: z.array(ReviewedFileEntry).optional() });
+/** A reviewed file as setup.ps1 found it: the ProtectedFile metadata plus the SHA-256 it computed on the trusted host (null when it couldn't). */
+export const ReviewedFile = z.strictObject({ ...ProtectedFile.shape, sha256: z.string().nullable() });
+export type ReviewedFile = z.infer<typeof ReviewedFile>;
 /** At most this many files; a longer list is refused (targeted protection, not a blanket change). */
 export const MAX_PROTECTED_FILES = 20;
 
@@ -240,7 +250,7 @@ export const Inventory = z.strictObject({
   protectedRepo: ProtectedRepo,
   siblingScan: SiblingScan,
   /** Targeted protection (Step 1D.2F): the private list as raw text (null when absent) and every listed or journaled file. */
-  protectedFiles: z.strictObject({ listFile: z.string(), listJson: z.string().nullable(), files: z.array(ProtectedFile) }),
+  protectedFiles: z.strictObject({ listFile: z.string(), listJson: z.string().nullable(), files: z.array(ProtectedFile), reviewedFiles: z.array(ReviewedFile) }),
   /** Folders that must already be private to the developer (profile, TEMP, ~/.claude); setup never changes them. */
   privateRoots: z.array(PathInventory),
   sandbox: z.strictObject({ root: PathInventory, runtime: PathInventory, work: PathInventory, reparsePoints: z.number().int().nonnegative(), runtimeScan: ChildScan }),
@@ -747,11 +757,13 @@ export function siblingFindings(inv: Inventory): Finding[] {
  * account could read through their ACL, or whose access can't be decided (unreadable ACL, a grant to
  * a principal not yet classified by the observed token). They don't block installing the account,
  * which launches nothing, but `-Verify` fails on them, and a launch requires `-Verify` to pass.
+ * A file with a valid reviewed exception (exact path, same identity and fingerprint) is accepted;
+ * a stale exception is itself a problem (reviewedClearance).
  */
 export function sensitiveFileProblems(inv: Inventory, id: EvalIdentity = evalIdentity(inv)): string[] {
-  const problems: string[] = [];
+  const { cleared, problems } = reviewedClearance(inv);
   for (const file of inv.siblingScan.sensitiveFiles) {
-    if (!file.exists) continue;
+    if (!file.exists || cleared.has(file.path)) continue;
     if (file.protected === null) {
       problems.push(`${file.path} (its ACL could not be read)`);
       continue;
@@ -766,8 +778,10 @@ export function sensitiveFileProblems(inv: Inventory, id: EvalIdentity = evalIde
 
 function sensitiveFindings(inv: Inventory, id: EvalIdentity): Finding[] {
   const problems = sensitiveFileProblems(inv, id);
-  if (problems.length === 0) return [];
-  return [{ level: 'warning', topic: 'sensitive-files', message: `The evaluation account could read sensitive-looking files next to the repository: ${problems.join('; ')}. Not changed by setup; -Verify fails, and so no investigator may launch, until they are protected or moved.` }];
+  const cleared = [...reviewedClearance(inv).cleared];
+  const findings: Finding[] = cleared.length > 0 ? [{ level: 'info', topic: 'sensitive-files', message: `Reviewed by the developer as not sensitive (exact path, same file and fingerprint as at review): ${cleared.join(', ')}. This grants no permission.` }] : [];
+  if (problems.length === 0) return findings;
+  return [...findings, { level: 'warning', topic: 'sensitive-files', message: `The evaluation account could read sensitive-looking files next to the repository, or a review is stale: ${problems.join('; ')}. Not changed by setup; -Verify fails, and so no investigator may launch, until they are protected, moved or reviewed.` }];
 }
 
 // ---------------------------------------------------------------------------
@@ -779,24 +793,68 @@ const isGroupAce = (inv: Inventory, a: Ace) => (inv.group.sid !== null && a.sid 
 const fileOf = (inv: Inventory, listed: string) => inv.protectedFiles.files.find((f) => f.path === listed);
 
 /** The listed paths, or why the private list can't be used. Every problem fails closed. */
-export function protectedFileList(inv: Inventory): { files: string[]; problem: string | null } {
+export function protectedFileList(inv: Inventory): { files: string[]; reviewed: ReviewedFileEntry[]; problem: string | null } {
   const { listFile, listJson } = inv.protectedFiles;
-  if (listJson === null) return { files: [], problem: `${listFile} does not exist: the files approved for targeted protection are not listed` };
+  const fail = (problem: string) => ({ files: [], reviewed: [], problem });
+  if (listJson === null) return fail(`${listFile} does not exist: the files approved for targeted protection are not listed`);
   let parsed: ReturnType<typeof ProtectedFilesList.safeParse>;
   try {
     parsed = ProtectedFilesList.safeParse(JSON.parse(listJson.replace(/^\uFEFF/, '')));
   } catch {
-    return { files: [], problem: `${listFile} is not valid JSON` };
+    return fail(`${listFile} is not valid JSON`);
   }
-  if (!parsed.success) return { files: [], problem: `${listFile} is not a valid list ({"schema": 1, "files": ["C:\\\\…", …]})` };
+  if (!parsed.success) return fail(`${listFile} is not a valid list ({"schema": 1, "files": ["C:\\\\…", …], optional "reviewed": [{"path", "fileId", "sha256"}, …]})`);
   const files = parsed.data.files;
-  if (files.length > MAX_PROTECTED_FILES) return { files: [], problem: `${listFile} lists ${files.length} files, more than ${MAX_PROTECTED_FILES}: targeted protection, not a blanket change` };
+  const reviewed = parsed.data.reviewed ?? [];
+  if (files.length > MAX_PROTECTED_FILES) return fail(`${listFile} lists ${files.length} files, more than ${MAX_PROTECTED_FILES}: targeted protection, not a blanket change`);
+  if (reviewed.length > MAX_PROTECTED_FILES) return fail(`${listFile} lists ${reviewed.length} reviewed files, more than ${MAX_PROTECTED_FILES}`);
   const seen = new Set<string>();
-  for (const f of files) {
-    if (seen.has(f.toLowerCase())) return { files: [], problem: `${listFile} lists ${f} twice` };
+  for (const f of [...files, ...reviewed.map((r) => r.path)]) {
+    if (seen.has(f.toLowerCase())) return fail(`${listFile} lists ${f} twice (a protected file can't also be reviewed as not sensitive)`);
     seen.add(f.toLowerCase());
   }
-  return { files, problem: null };
+  // A reviewed exception names one existing file by its exact path: no wildcard, nothing in the
+  // repository (ground truth), the sandbox root or setup's own private folder, no answer file.
+  const stateDir = path.win32.dirname(inv.config.credentialFile);
+  for (const { path: p } of reviewed) {
+    if (!/^[A-Za-z]:(\\[^\\*?]+)+$/.test(p)) return fail(`${listFile}: the reviewed path ${p} is not one exact file path`);
+    if (isWithin(p, inv.config.denyRoot) || isWithin(p, inv.config.root) || isWithin(p, stateDir) || /^truth\.json$/i.test(path.win32.basename(p))) {
+      return fail(`${listFile}: ${p} can't be reviewed as not sensitive (inside the protected repository, the sandbox root or setup's private folder, or an answer file)`);
+    }
+  }
+  return { files, reviewed, problem: null };
+}
+
+/**
+ * Which reviewed exceptions still hold: the exact path, still a plain file with one name and no link
+ * on its path, the same file identity and the same SHA-256 as at review time. Anything else (a
+ * missing, replaced, modified or unreadable file) is stale and fails closed: the file stays flagged
+ * and the stale entry is reported. Plan and `-Verify` both judge through this one function.
+ */
+export function reviewedClearance(inv: Inventory): { cleared: Set<string>; problems: string[] } {
+  const cleared = new Set<string>();
+  const problems: string[] = [];
+  const list = protectedFileList(inv);
+  if (list.problem) return { cleared, problems };
+  for (const entry of list.reviewed) {
+    const f = inv.protectedFiles.reviewedFiles.find((r) => r.path === entry.path);
+    const why = !f
+      ? 'it was not inventoried'
+      : !f.exists
+        ? 'the file no longer exists'
+        : !f.isFile || f.reparse || f.linkComponents.length > 0 || f.canonical !== f.path || f.links !== 1
+          ? 'it is no longer one plain file under that exact path (a folder, a link, a link on its path, another spelling or hard links)'
+          : f.fileId !== entry.fileId
+            ? 'the file was replaced since the review (file identity changed)'
+            : f.sha256 === null
+              ? 'its fingerprint could not be computed'
+              : f.sha256 !== entry.sha256
+                ? 'the file was modified since the review (fingerprint changed)'
+                : null;
+    if (why) problems.push(`stale review of ${entry.path}: ${why}; review it again or remove the entry`);
+    else cleared.add(entry.path);
+  }
+  return { cleared, problems };
 }
 
 /**
@@ -1187,7 +1245,7 @@ export function verifySetup(inv: Inventory): VerifyReport {
   const targeted = fileDenyProblems(inv, id);
   add('file-denies', targeted.length === 0, targeted.length === 0 ? `${protectedFileList(inv).files.length} listed files carry the recorded deny, on the same file, effective for read and write` : targeted.join(' | '));
   const sensitive = sensitiveFileProblems(inv, id);
-  add('sensitive-files', sensitive.length === 0, sensitive.length === 0 ? `${inv.siblingScan.sensitiveFiles.length} sensitive-looking files next to the repository, none readable by the evaluation account` : `readable or undecided: ${sensitive.join('; ')}`);
+  add('sensitive-files', sensitive.length === 0, sensitive.length === 0 ? `${inv.siblingScan.sensitiveFiles.length} sensitive-looking files next to the repository, none readable by the evaluation account except ${reviewedClearance(inv).cleared.size} reviewed as not sensitive` : `readable, undecided or stale: ${sensitive.join('; ')}`);
   const root = inv.denyRoot;
   add('deny-ace', root.aces.some((a) => isPlannedDeny(a, inv)), `explicit deny for ${config.group} on ${config.denyRoot}`);
   const self = evalReadAccess(root.aces, id.matches, 'self');

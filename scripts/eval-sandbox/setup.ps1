@@ -466,20 +466,48 @@ function Get-ProtectedFileInventory([string]$Path) {
   $entry
 }
 
-# The private list (as raw text for the planner to validate) and every listed or journaled file.
+# The SHA-256 of a file the developer reviewed as not sensitive, and only of such a file (never of
+# a protected file): read here, as the developer on the trusted host, to tell whether it changed
+# since the review. Only the digest leaves this function; nothing of the contents is printed.
+function Get-ReviewedFingerprint([string]$Path) {
+  try {
+    $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+    try {
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      (($sha.ComputeHash($stream)) | ForEach-Object { $_.ToString('x2') }) -join ''
+    } finally { $stream.Dispose() }
+  } catch { $null }
+}
+
+# The private list (as raw text for the planner to validate), every listed or journaled file, and
+# every reviewed file with its fingerprint.
 function Get-ProtectedFiles($Recorded) {
   $listJson = $null
   $paths = New-Object System.Collections.Generic.List[string]
+  $reviewed = New-Object System.Collections.Generic.List[object]
   if (Test-Path -LiteralPath $ProtectedListFile -PathType Leaf) {
     $listJson = [System.IO.File]::ReadAllText($ProtectedListFile, [System.Text.Encoding]::UTF8)
     try { foreach ($p in @((ConvertFrom-Json $listJson).files)) { if ($p -is [string] -and -not $paths.Contains($p)) { $paths.Add($p) } } } catch { }
+    try {
+      $list = ConvertFrom-Json $listJson
+      if ($list.PSObject.Properties.Name -contains 'reviewed') {
+        foreach ($r in @($list.reviewed)) {
+          if (-not ($r.path -is [string])) { continue }
+          $entry = Get-ProtectedFileInventory $r.path
+          $digest = $null
+          if ($entry.exists -and $entry.isFile -and -not $entry.reparse -and $entry.links -eq 1) { $digest = Get-ReviewedFingerprint $r.path }
+          $entry['sha256'] = $digest
+          $reviewed.Add($entry)
+        }
+      }
+    } catch { }
   }
   if ($Recorded -and ($Recorded.PSObject.Properties.Name -contains 'fileDenies')) {
     foreach ($r in @($Recorded.fileDenies)) { if ($r -and -not $paths.Contains([string]$r.path)) { $paths.Add([string]$r.path) } }
   }
   $files = New-Object System.Collections.Generic.List[object]
   foreach ($p in $paths) { $files.Add((Get-ProtectedFileInventory $p)) }
-  [ordered]@{ listFile = $ProtectedListFile; listJson = $listJson; files = $files.ToArray() }
+  [ordered]@{ listFile = $ProtectedListFile; listJson = $listJson; files = $files.ToArray(); reviewedFiles = $reviewed.ToArray() }
 }
 
 function Get-Inventory {

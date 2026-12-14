@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { copyFile, link, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,8 +8,8 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 import { promisify } from 'node:util';
 import { denyRootFor, REPO_ROOT, SANDBOX_MARKER, SETUP_SCRIPT } from '../sandbox/config.ts';
-import { ADMINISTRATORS_SID, evalIdentity, evalPrincipals, evalReadAccess, INHERIT, Inventory, isWithin, markerFor, normalizeRemote, planHash, planRemoval, planSetup, PROPAGATE, RIGHTS, SetupState as SetupStateSchema, USERS_SID, verifySetup } from '../sandbox/setup-plan.ts';
-import type { AclShape, Ace, ActionKind, ChildScan, PathInventory, Plan, Principal, ProtectedFile, SetupState, SiblingScan } from '../sandbox/setup-plan.ts';
+import { ADMINISTRATORS_SID, evalIdentity, evalPrincipals, evalReadAccess, INHERIT, Inventory, isWithin, markerFor, normalizeRemote, planHash, planRemoval, planSetup, PROPAGATE, reviewedClearance, RIGHTS, sensitiveFileProblems, SetupState as SetupStateSchema, USERS_SID, verifySetup } from '../sandbox/setup-plan.ts';
+import type { AclShape, Ace, ActionKind, ChildScan, PathInventory, Plan, Principal, ProtectedFile, ReviewedFile, SetupState, SiblingScan } from '../sandbox/setup-plan.ts';
 
 // R4b Step 1D: the setup planner (pure, synthetic inventories, ACLs and tokens) and setup.ps1's
 // no-mutation modes. No account, group or ACL is ever created or changed here; the PowerShell runs
@@ -93,7 +94,7 @@ function inventory(edit: (inv: Inventory) => void = () => {}): Inventory {
     childScan: scan(REPO, openChildren()),
     protectedRepo: { git: 'dir', remotes: [REMOTE], worktrees: [], alternates: false },
     siblingScan: cleanSiblings(),
-    protectedFiles: { listFile: LIST_FILE, listJson: listJson(), files: PFILES.map((p, i) => pfile(p, i)) },
+    protectedFiles: { listFile: LIST_FILE, listJson: listJson(), files: PFILES.map((p, i) => pfile(p, i)), reviewedFiles: [] },
     privateRoots: ['C:\\Users\\dev', 'C:\\Users\\dev\\.claude', 'C:\\Users\\dev\\AppData\\Local\\Temp'].map((p) => pathInv(p, [system, dev])),
     sandbox: { root: pathInv('C:\\td-eval', [], false), runtime: pathInv('C:\\td-eval\\runtime', [], false), work: pathInv('C:\\td-eval\\work', [], false), reparsePoints: 0, runtimeScan: scan('C:\\td-eval\\runtime', []) },
     credentialFileExists: false,
@@ -682,7 +683,7 @@ describe('R4b Step 1D.2E: copies of the answers next to the repository block ins
     const readable = cleanSiblings({ sensitiveFiles: [file([admins, system, users(true, 0), authUsers(0)])] });
     const plan = planSetup(inventory((inv) => (inv.siblingScan = readable)));
     assert.equal(plan.blocked, false, 'installing the account launches nothing');
-    assert.match(plan.findings.find((f) => f.topic === 'sensitive-files')!.message, /could read sensitive-looking files next to the repository: C:\\GIT\\other-repo\\\.env\.local \(BUILTIN\\Users: Allow ReadAndExecute/);
+    assert.match(plan.findings.find((f) => f.topic === 'sensitive-files')!.message, /could read sensitive-looking files next to the repository, or a review is stale: C:\\GIT\\other-repo\\\.env\.local \(BUILTIN\\Users: Allow ReadAndExecute/);
     assert.deepEqual(failed(applied((inv) => (inv.siblingScan = readable))), ['sensitive-files']);
     const denied = cleanSiblings({ sensitiveFiles: [file([groupAce('Deny', RIGHTS.FULL_CONTROL, false, 0), admins, system, users(true, 0), authUsers(0)])] });
     assert.deepEqual(failed(applied((inv) => (inv.siblingScan = denied))), []);
@@ -830,6 +831,102 @@ describe('R4b Step 1D.2F: a targeted deny on each listed file', () => {
   });
 });
 
+describe('R4b Step 1D.2F fix: a file reviewed as not sensitive (exact path, identity and fingerprint)', () => {
+  const REVIEWED = 'C:\\GIT\\delta\\.npmrc';
+  const OTHER = 'C:\\GIT\\epsilon\\.npmrc';
+  const RID = '0000abcd-00000000000000aa';
+  const SHA = 'a'.repeat(64);
+  const entry = (edit: Partial<{ path: string; fileId: string; sha256: string }> = {}) => ({ path: REVIEWED, fileId: RID, sha256: SHA, ...edit });
+  const found = (edit: Partial<ReviewedFile> = {}): ReviewedFile => ({ ...pfile(REVIEWED, 0), fileId: RID, sha256: SHA, ...edit });
+  /** The reviewed .npmrc (and optionally another one) is readable through inherited rules, as on this machine. */
+  const review = (entries: unknown[] = [entry()], files: ReviewedFile[] = [found()], sensitive: string[] = [REVIEWED]) => (inv: Inventory) => {
+    inv.protectedFiles.listJson = JSON.stringify({ schema: 1, files: PFILES, reviewed: entries });
+    inv.protectedFiles.reviewedFiles = files;
+    inv.siblingScan = cleanSiblings({ sensitiveFiles: sensitive.map((p) => pathInv(p, inheritedFileAces())) });
+  };
+  const detail = (inv: Inventory) => verifySetup(inv).checks.find((c) => c.id === 'sensitive-files')!.detail;
+
+  test('the exact reviewed file passes the sensitive-files check; the plan says so and gains no action (no permission is granted)', () => {
+    assert.deepEqual(failed(applied(review())), []);
+    assert.deepEqual(failed(applied(review([]))), ['sensitive-files'], 'without the review it is flagged, as before');
+    const plan = planSetup(inventory(review()));
+    assert.match(plan.findings.find((f) => f.topic === 'sensitive-files' && f.level === 'info')!.message, /Reviewed by the developer as not sensitive .*C:\\GIT\\delta\\\.npmrc\. This grants no permission/);
+    assert.ok(!plan.findings.some((f) => f.topic === 'sensitive-files' && f.level === 'warning'));
+    assert.equal(plan.sha256, planSetup(inventory()).sha256, 'same actions, same hash');
+  });
+
+  test('only that exact path: another .npmrc stays flagged, and an entry spelled differently does not match', () => {
+    const both = applied(review([entry()], [found()], [REVIEWED, OTHER]));
+    assert.deepEqual(failed(both), ['sensitive-files']);
+    assert.match(detail(both), /C:\\GIT\\epsilon\\\.npmrc/);
+    assert.doesNotMatch(detail(both), /delta/);
+    const upper = REVIEWED.toUpperCase();
+    const casing = applied(review([entry({ path: upper })], [found({ path: upper, canonical: REVIEWED })]));
+    assert.deepEqual(failed(casing), ['sensitive-files']);
+    assert.match(detail(casing), /stale review of C:\\GIT\\DELTA\\\.NPMRC: it is no longer one plain file under that exact path/);
+  });
+
+  test('a replaced, modified, missing, linked or unreadable file invalidates the review (fails closed, plan and Verify alike)', () => {
+    const cases: [Partial<ReviewedFile>, RegExp][] = [
+      [{ fileId: '0000abcd-00000000000000bb' }, /replaced since the review \(file identity changed\)/],
+      [{ sha256: 'b'.repeat(64) }, /modified since the review \(fingerprint changed\)/],
+      [{ exists: false }, /the file no longer exists/],
+      [{ isFile: false }, /no longer one plain file/],
+      [{ reparse: true }, /no longer one plain file/],
+      [{ linkComponents: ['C:\\GIT\\delta'] }, /no longer one plain file/],
+      [{ links: 2 }, /no longer one plain file/],
+      [{ sha256: null }, /fingerprint could not be computed/],
+    ];
+    for (const [edit, message] of cases) {
+      const inv = applied(review([entry()], [found(edit)]));
+      assert.deepEqual(failed(inv), ['sensitive-files'], JSON.stringify(edit));
+      assert.match(detail(inv), message, JSON.stringify(edit));
+      const plan = planSetup(inventory(review([entry()], [found(edit)])));
+      assert.match(plan.findings.find((f) => f.topic === 'sensitive-files' && f.level === 'warning')!.message, /stale review of C:\\GIT\\delta\\\.npmrc/, JSON.stringify(edit));
+    }
+    assert.match(detail(applied(review([entry()], []))), /stale review .*it was not inventoried/);
+  });
+
+  test('no wildcard, folder, repository, sandbox, private-folder or answer-file exception; a malformed or duplicated entry fails closed', () => {
+    const invalid: [unknown[], RegExp][] = [
+      [[entry({ path: 'C:\\GIT\\delta\\*.npmrc' })], /is not one exact file path/],
+      [[entry({ path: 'C:\\GIT\\delta\\?npmrc' })], /is not one exact file path/],
+      [[entry({ path: 'delta\\.npmrc' })], /is not one exact file path/],
+      [[entry({ path: `${REPO}\\.npmrc` })], /can't be reviewed as not sensitive/],
+      [[entry({ path: `${REPO}\\evals\\scenarios\\S01\\truth.json` })], /can't be reviewed as not sensitive/],
+      [[entry({ path: 'C:\\GIT\\copy\\truth.json' })], /can't be reviewed as not sensitive/],
+      [[entry({ path: 'C:\\td-eval\\runtime\\x.json' })], /can't be reviewed as not sensitive/],
+      [[entry({ path: 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-token.json' })], /can't be reviewed as not sensitive/],
+      [[{ path: REVIEWED, fileId: RID }], /is not a valid list/],
+      [[entry({ sha256: 'xyz' })], /is not a valid list/],
+      [[entry(), entry()], /twice/],
+    ];
+    for (const [entries, message] of invalid) {
+      const plan = planSetup(inventory(review(entries)));
+      assert.match(blockers(plan).join(), message, JSON.stringify(entries));
+      assert.deepEqual(plan.actions, [], 'nothing is planned');
+      assert.ok(failed(applied(review(entries))).includes('file-denies'), 'Verify fails');
+      assert.ok(failed(applied(review(entries))).includes('sensitive-files'), 'and the file stays flagged');
+    }
+    const folder = applied(review([entry({ path: 'C:\\GIT\\delta' })], [found({ path: 'C:\\GIT\\delta', canonical: 'C:\\GIT\\delta', isFile: false })], ['C:\\GIT\\delta\\.npmrc']));
+    assert.deepEqual(failed(folder), ['sensitive-files'], 'a folder is never cleared, nor anything inside it');
+  });
+
+  test('the protected files stay mandatory: none of them can be reviewed away, and file-denies still requires each', () => {
+    const plan = planSetup(inventory(review([entry({ path: PFILES[0] })], [found({ path: PFILES[0]!, canonical: PFILES[0]! })])));
+    assert.match(blockers(plan).join(), /lists C:\\GIT\\alpha\\\.env\.local twice \(a protected file can't also be reviewed as not sensitive\)/);
+    assert.deepEqual(failed(applied((inv) => (review()(inv), (inv.protectedFiles.files[0]!.acl.aces = inheritedFileAces())))), ['file-denies'], 'a review elsewhere never excuses a protected file');
+  });
+
+  test('Plan and Verify judge the review through the same function: a plan warning exactly when Verify fails the check', () => {
+    const variants: ((inv: Inventory) => void)[] = [review(), review([]), review([entry()], [found({ sha256: 'c'.repeat(64) })]), review([entry()], [found()], [REVIEWED, OTHER]), () => {}];
+    for (const v of variants) {
+      const warns = planSetup(inventory(v)).findings.some((f) => f.topic === 'sensitive-files' && f.level === 'warning');
+      assert.equal(warns, failed(applied(v)).includes('sensitive-files'));
+    }
+  });
+});
+
 describe('setup.ps1 never changes anything without -Apply/-Remove and the reviewed hash', () => {
   const script = readFileSync(SETUP_SCRIPT, 'utf8');
   // Commands and .NET calls that persist a change (in-memory ACL objects are not listed).
@@ -889,7 +986,12 @@ describe('setup.ps1 never changes anything without -Apply/-Remove and the review
     };
     for (const fn of ['Get-ProtectedFileInventory', 'Get-FileIdentity', 'Test-FileDenyAce']) assert.doesNotMatch(body(fn), /ReadAll|Get-Content|OpenRead|OpenText|StreamReader|Import-|Copy-Item|Get-FileHash/, fn);
     assert.deepEqual(body('Get-ProtectedFiles').match(/ReadAll\w*\(\$?\w+/g), ['ReadAllText($ProtectedListFile'], 'the only file read there is the private list');
-    assert.doesNotMatch(script, /Get-FileHash|HashAlgorithm|SHA256/);
+    // Only a file reviewed as not sensitive is fingerprinted, never a protected file.
+    assert.doesNotMatch(script, /Get-FileHash|HashAlgorithm/);
+    assert.equal((script.match(/SHA256/g) ?? []).length, 1);
+    assert.match(body('Get-ReviewedFingerprint'), /SHA256/);
+    assert.deepEqual(script.match(/Get-ReviewedFingerprint \$\w+(\.\w+)?/g), ['Get-ReviewedFingerprint $r.path'], 'called once, on a reviewed entry');
+    assert.match(body('Get-ProtectedFiles'), /foreach \(\$r in @\(\$list\.reviewed\)\)[\s\S]*Get-ReviewedFingerprint \$r\.path/);
     assert.match(script, /'add-file-deny' \{\s+# Only a file the reviewed list names/, 'the apply step re-checks the list, the file kind, its identity and its links');
   });
 
@@ -1193,6 +1295,38 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.equal(whatIf.code, 0, whatIf.stderr);
     assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, plan.actions.length);
     assert.deepEqual(await snapshot(s), before, 'journal byte-identical, files and ACLs untouched');
+  });
+
+  test('R4b Step 1D.2F fix: a reviewed file is fingerprinted on the host (digest only), protected files never are; modifying or replacing it invalidates the review', async (t) => {
+    const s = await sandbox(t);
+    const reviewed = path.join(s.tmp, 'reviewed', '.npmrc');
+    await mkdir(path.dirname(reviewed));
+    await writeFile(reviewed, `${CONTENT_MARKER}-reviewed`);
+    const writeReview = (fileId: string, sha256: string) => writeFile(s.listFile, JSON.stringify({ schema: 1, files: s.protectedFiles, reviewed: [{ path: reviewed, fileId, sha256 }] }));
+    const inventoryNow = async () => {
+      const r = await s.run(['-InventoryOnly']);
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(!r.stdout.includes(CONTENT_MARKER), 'no content in the inventory');
+      return Inventory.parse(JSON.parse(r.stdout));
+    };
+    await writeReview('00000000-0000000000000000', '0'.repeat(64));
+    const first = await inventoryNow();
+    const seen = first.protectedFiles.reviewedFiles[0]!;
+    assert.equal(seen.path, reviewed);
+    assert.equal(seen.sha256, createHash('sha256').update(`${CONTENT_MARKER}-reviewed`).digest('hex'), 'the host computes the SHA-256 of the reviewed file');
+    assert.ok(first.protectedFiles.files.every((f) => !('sha256' in f)), 'the protected files are never fingerprinted');
+    // Bind the review to what the host saw: identity and fingerprint.
+    await writeReview(seen.fileId!, seen.sha256!);
+    const sensitiveHere = (inv: Inventory) => ((inv.siblingScan = cleanSiblings({ sensitiveFiles: [pathInv(reviewed, inheritedFileAces())] })), inv);
+    assert.deepEqual([...reviewedClearance(await inventoryNow()).cleared], [reviewed]);
+    assert.deepEqual(sensitiveFileProblems(sensitiveHere(await inventoryNow())), [], 'cleared while unchanged');
+    // Modified in place: same identity, other fingerprint.
+    await writeFile(reviewed, `${CONTENT_MARKER}-reviewed-and-changed`);
+    assert.match(sensitiveFileProblems(sensitiveHere(await inventoryNow())).join(), /modified since the review/);
+    // Replaced: restored to the reviewed bytes, but another file.
+    await rm(reviewed);
+    await writeFile(reviewed, `${CONTENT_MARKER}-reviewed`);
+    assert.match(sensitiveFileProblems(sensitiveHere(await inventoryNow())).join(), /replaced since the review/);
   });
 
   async function syntheticState(s: Awaited<ReturnType<typeof sandbox>>, edit: (state: Record<string, unknown>) => void = () => {}) {
