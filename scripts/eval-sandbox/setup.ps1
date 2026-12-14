@@ -728,8 +728,10 @@ function Invoke-SetupAction($Action, $State, [string]$Nonce) {
       $user = Get-LocalUser -Name $Account
       if (-not $State.account -or $user.SID.Value -ne $State.account.sid) { throw "$Account is not the recorded account." }
       $groupSid = Resolve-GroupSid $Action.group $State
-      # Idempotent: New-LocalUser may already have added the account to Users.
-      if ((Get-MemberSids (Get-GroupNameBySid $groupSid)) -notcontains $user.SID.Value) { Add-LocalGroupMember -SID $groupSid -Member $user.SID }
+      # Idempotent: the account may already be a member. -Member takes LocalPrincipal[], which converts
+      # only from a string; $user (a LocalUser, so a LocalPrincipal carrying the SID just checked) binds
+      # as it is, with no name or SID string to resolve.
+      if ((Get-MemberSids (Get-GroupNameBySid $groupSid)) -notcontains $user.SID.Value) { Add-LocalGroupMember -SID $groupSid -Member $user }
     }
     'add-deny-ace' {
       if ($Action.target -ne $DenyRoot) { throw "Unexpected deny target $($Action.target)" }

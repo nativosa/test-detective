@@ -392,6 +392,29 @@ describe('I1: interrupted runs are reconciled from the journal (before and after
     assert.deepEqual(removal.actions.map((a) => [a.kind, a.sid ?? null]), [['resolve-pending', SID], ['remove-group', SID]], 'Remove deletes exactly the adopted group and nothing unrecorded');
   });
 
+  test('the second real -Apply\'s interrupted state (group adopted, account created and recorded, add-member failed before any change): both memberships re-planned; nothing created twice; a rollback deletes only the recorded objects', () => {
+    const real = (edit: (inv: Inventory) => void = () => {}) => at('add-member', `${PC}\\td-eval`, null, (inv) => {
+      inv.group = { name: 'td-eval-sandbox', exists: true, sid: GROUP_SID, description: markerFor(G_NONCE), memberships: [], enabled: null, profilePath: null };
+      inv.account = { name: 'td-eval', exists: true, sid: ACCOUNT_SID, description: markerFor(U_NONCE), memberships: [], enabled: true, profilePath: null };
+      inv.state = { ...inv.state!, group: { name: 'td-eval-sandbox', sid: GROUP_SID, nonce: G_NONCE }, account: { name: 'td-eval', sid: ACCOUNT_SID, nonce: U_NONCE }, credentialFile: inv.config.credentialFile };
+      inv.credentialFileExists = true;
+      inv.credentialUserName = `${PC}\\td-eval`;
+      edit(inv);
+    });
+    const plan = planSetup(real());
+    assert.equal(plan.blocked, false, JSON.stringify(blockers(plan)));
+    assert.deepEqual([plan.actions[0]!.kind, plan.actions[0]!.resolution], ['resolve-pending', 'discard']);
+    assert.deepEqual(plan.actions.filter((a) => a.kind === 'add-member').map((a) => a.group), [USERS_SID, GROUP_SID], 'Users, then the recorded group by its SID');
+    assert.ok(!kinds(plan).some((k) => k === 'create-group' || k === 'create-user' || /^remove-/.test(k)), 'nothing created twice, nothing deleted');
+    assert.match(blockers(planSetup(real((inv) => (inv.credentialUserName = `${PC}\\someone`)))).join(), /does not decrypt to TESTPC\\td-eval/, 'the stored credential must still be the account\'s');
+    assert.deepEqual(planRemoval(real()).actions.map((a) => [a.kind, a.sid ?? a.target]), [
+      ['resolve-pending', `${PC}\\td-eval`],
+      ['remove-user', ACCOUNT_SID],
+      ['remove-group', GROUP_SID],
+      ['remove-file', 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-account.xml'],
+    ]);
+  });
+
   test('add-member: always re-planned from the observed memberships', () => {
     const plan = planSetup(at('add-member', 'TESTPC\\td-eval', null, (inv) => {
       groupRecorded(inv);
@@ -992,6 +1015,8 @@ describe('setup.ps1 never changes anything without -Apply/-Remove and the review
     assert.match(script, /WriteAllText\(\$tmp, .*\[System\.IO\.File\]::Replace\(\$tmp, \$StateFile, \[NullString\]::Value\)/s);
     assert.doesNotMatch(script, /::Replace\([^)]*\$null\)/, 'never $null for a .NET string parameter (Windows PowerShell 5.1 passes "")');
     assert.match(script, /\[System\.IO\.Directory\]::CreateDirectory\(\$Action\.target, \(New-FolderSecurity/);
+    assert.match(script, /Add-LocalGroupMember -SID \$groupSid -Member \$user \}/, 'the LocalUser object itself, never its SecurityIdentifier (PowerShell 5.1 cannot convert it)');
+    assert.doesNotMatch(script, /-Member \$\w+\.SID/);
     assert.doesNotMatch(script, /New-Item -ItemType Directory -Path \$Action\.target/);
     assert.doesNotMatch(script, /\[string\]\$(CredentialFile|StateFile|TokenFile)/, 'no parameter can redirect a write');
     assert.match(script, /\$Cli = Join-Path \$RepoRoot 'src\\eval\\sandbox\\setup-cli\.ts'/);
@@ -1565,3 +1590,255 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.deepEqual((await readdir(r.secret)).sort(), ['eval-sandbox-state.json']);
   });
 });
+
+/**
+ * R4b: setup.ps1's own action functions (every `function` of the script, extracted at test time,
+ * not copies) in Windows PowerShell 5.1, on disposable folders and files. The built-in, empty group
+ * Guests (S-1-5-32-546) stands in for the sandbox group, so every ACE lands on a disposable temp
+ * path only. Membership runs under -WhatIf (and is skipped when elevated), so no principal changes.
+ * Creating or deleting accounts and groups, a real membership change and a profile deletion need
+ * elevation and stay untested here.
+ */
+describe('setup.ps1 action functions on disposable paths (Windows PowerShell 5.1)', { skip: process.platform !== 'win32' && 'Windows only', timeout: 300_000 }, () => {
+  const GUESTS = 'S-1-5-32-546';
+  const POWER_USERS = 'S-1-5-32-547';
+  const FULL = String(RIGHTS.FULL_CONTROL);
+
+  async function runActions(t: { after: (fn: () => Promise<void>) => void }) {
+    const root = await mkdtemp(path.join(tmpdir(), 'td-actions-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const source = readFileSync(SETUP_SCRIPT, 'utf8');
+    const identity = /^\$FileIdentitySource = @'\r?\n[\s\S]*?\r?\n'@/m.exec(source);
+    const functions = [...source.matchAll(/^function [\w-]+[^\r\n]*\{[\s\S]*?\r?\n\}(?=\r?\n)/gm)].map((m) => m[0]);
+    assert.ok(identity && functions.length > 20, 'setup.ps1 functions extracted');
+    for (const name of ['Invoke-SetupAction', 'Invoke-RemovalAction', 'Save-State', 'Resolve-GroupSid', 'New-FolderSecurity', 'Get-FileIdentity']) assert.ok(functions.some((f) => f.startsWith(`function ${name}`)), name);
+    const harness = [
+      'Set-StrictMode -Version 3.0',
+      "$ErrorActionPreference = 'Stop'",
+      `$Root = '${root}'`,
+      "$Computer = $env:COMPUTERNAME; $Marker = 'test-detective evaluation sandbox (R4b)'; $Group = 'Guests'; $Account = [Environment]::UserName; $Mode = 'apply'",
+      "$SecretDir = Join-Path $Root 'secret'; $StateFile = Join-Path $SecretDir 'eval-sandbox-state.json'; $CredentialFile = Join-Path $SecretDir 'eval-account.xml'; $TokenFile = Join-Path $SecretDir 'eval-token.json'; $ProtectedListFile = Join-Path $SecretDir 'eval-protected-files.json'",
+      "$DrivePath = '^[A-Za-z]:\\\\[^\\\\<>:\"|?*]+(\\\\[^\\\\<>:\"|?*]+)*$'",
+      "$DenyRoot = Join-Path $Root 'repo'; $SandboxRoot = Join-Path $Root 'sandbox'",
+      identity![0],
+      ...functions,
+      ACTIONS_SCENARIO,
+    ].join('\r\n');
+    const file = path.join(root, 'harness.ps1');
+    await writeFile(file, harness);
+    let stdout = '';
+    let stderr = '';
+    try {
+      ({ stdout, stderr } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], { windowsHide: true, timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }));
+    } catch (error) {
+      ({ stdout, stderr } = error as { stdout: string; stderr: string });
+    }
+    const results = new Map<string, unknown>();
+    for (const line of stdout.split(/\r?\n/)) if (line.startsWith('TD-RESULT ')) {
+      const r = JSON.parse(line.slice(10)) as { name: string; value: unknown };
+      results.set(r.name, r.value);
+    }
+    return { results, stdout, stderr, root };
+  }
+  const acesOf = (v: unknown) => (v as { protected: boolean; aces: string[] | string }).aces;
+  const list = (v: unknown) => (Array.isArray(v) ? (v as string[]) : v === null || v === undefined ? [] : [v as string]);
+
+  test('the production actions apply and remove exactly their own ACEs and folders, refuse changed files, links and stale state, and leave everything else alone', async (t) => {
+    const { results: r, stdout, stderr } = await runActions(t);
+    const get = (name: string) => {
+      assert.ok(r.has(name), `${name} reported; stderr: ${stderr.slice(0, 2000)}`);
+      return r.get(name);
+    };
+    assert.equal(get('ps'), 5, 'Windows PowerShell 5.1');
+
+    // Repository deny: one explicit Deny FullControl, inherited by everything below; the unrelated ACE stays; removal takes out exactly it.
+    assert.equal(get('add-deny-ace'), 'ok');
+    assert.ok(list(acesOf(get('deny-root-acl'))).includes(`${GUESTS}|Deny|${FULL}|3|0|exp`));
+    assert.ok(list(acesOf(get('deny-root-acl'))).some((a) => a.startsWith(`${POWER_USERS}|Allow|`) && a.endsWith('|exp')), 'the unrelated explicit ACE stays');
+    assert.ok(list(acesOf(get('deny-child-acl'))).includes(`${GUESTS}|Deny|${FULL}|0|0|inh`), 'Windows propagated the inherited copy to a file below');
+    assert.equal(get('deny-test-ace'), true);
+    assert.equal(get('remove-deny-ace'), 'ok');
+    assert.ok(!list(acesOf(get('deny-root-acl-after'))).some((a) => a.startsWith(GUESTS)));
+    assert.ok(!list(acesOf(get('deny-child-acl-after'))).some((a) => a.startsWith(GUESTS)));
+    assert.ok(list(acesOf(get('deny-root-acl-after'))).some((a) => a.startsWith(`${POWER_USERS}|Allow|`)));
+    assert.equal(get('denyAces-after'), 0);
+
+    // Targeted file deny: refused for another file identity, then exactly one explicit ACE without inheritance; contents untouched.
+    assert.match(String(get('add-file-deny-wrong-id')), /changed since planning \(file identity or hard links\)/);
+    assert.ok(!list(acesOf(get('file-acl-after-refusal'))).some((a) => a.startsWith(GUESTS)), 'nothing applied when refused');
+    assert.equal(get('add-file-deny'), 'ok');
+    assert.ok(list(acesOf(get('file-acl'))).includes(`${GUESTS}|Deny|${FULL}|0|0|exp`));
+    assert.ok(list(acesOf(get('file-acl'))).some((a) => a.startsWith(`${POWER_USERS}|Allow|`) && a.endsWith('|exp')));
+    assert.equal(get('file-content-unchanged'), true);
+    assert.equal(get('file-recorded-id-matches'), true);
+    assert.equal(get('remove-file-deny'), 'ok');
+    assert.ok(!list(acesOf(get('file-acl-after-remove'))).some((a) => a.startsWith(GUESTS)));
+    // Replaced after protection: removal refuses the new file; the stale record is cleared only because the ACE is gone.
+    assert.equal(get('add-file-deny-b'), 'ok');
+    assert.match(String(get('remove-file-deny-replaced')), /was replaced; not touching it/);
+    assert.equal(get('forget-file-deny-replaced'), 'ok');
+    assert.equal(get('fileDenies-after'), 0);
+
+    // Sandbox folders: created with their protected ACL in one call; an existing one is refused; a folder holding a link is not deleted.
+    for (const f of ['sandbox', 'runtime', 'work']) assert.equal(get(`create-folder ${f}`), 'ok', f);
+    const rootAcl = get('acl sandbox') as { protected: boolean; aces: string[] };
+    assert.equal(rootAcl.protected, true);
+    assert.ok(list(rootAcl.aces).every((a) => a.endsWith('|exp')), 'explicit ACEs only');
+    assert.ok(list(rootAcl.aces).includes(`S-1-5-18|Allow|${FULL}|3|0|exp`) && list(rootAcl.aces).includes(`S-1-5-32-544|Allow|${FULL}|3|0|exp`));
+    assert.equal(list(rootAcl.aces).length, 3, 'SYSTEM, Administrators, the developer');
+    assert.ok(list(acesOf(get('acl runtime'))).some((a) => a.startsWith(`${GUESTS}|Allow|`) && a.endsWith('|3|0|exp')), 'the group reads the runtime');
+    assert.ok(!list(acesOf(get('acl work'))).some((a) => a.startsWith(GUESTS)), 'no group access to work');
+    assert.deepEqual([get('folder-acl-test sandbox'), get('folder-acl-test runtime'), get('folder-acl-test work')], [true, true, true]);
+    assert.match(String(get('create-folder again')), /appeared after planning/);
+    assert.match(String(get('remove-folder with link')), /contains links; not deleting/);
+    assert.equal(get('link target intact'), true);
+    for (const f of ['runtime', 'work', 'sandbox']) assert.equal(get(`remove-folder ${f}`), 'ok', f);
+    assert.equal(get('sandbox gone'), true);
+    assert.equal(get('folders-after'), 0);
+
+    // Membership: the fixed statement binds (under -WhatIf: nothing changes); the pre-fix statement fails to bind, as in the real run.
+    if (get('elevated') === true) {
+      t.diagnostic('elevated session: the -WhatIf membership check is skipped');
+    } else {
+      assert.equal(get('add-member-whatif'), 'ok');
+      assert.match(stdout, /What if: Performing the operation "Add member [^"]+" on target "S-1-5-32-546"/, 'the cmdlet accepted the member and stopped at -WhatIf');
+      assert.equal(get('guests-unchanged'), true);
+      assert.match(String(get('pre-fix-binding')), /Cannot bind parameter 'Member'.*SecurityIdentifier.*LocalPrincipal/s);
+    }
+    // A membership failure leaves the journal pending (recovered by the planner below).
+    assert.match(String(get('member-failure')), /is not the recorded account|Unexpected group reference/);
+    const journal = SetupStateSchema.parse(JSON.parse(String(get('journal-after-failure'))));
+    assert.equal(journal.pending?.kind, 'add-member');
+
+    // Rollback cmdlets bind their SID parameters from the journal's strings (-WhatIf stops them before any lookup or change).
+    for (const name of ['remove-user-missing', 'remove-group-missing']) assert.equal(get(name), 'ok', name);
+    assert.match(stdout, /What if: Performing the operation "Remove local user" on target "S-1-5-21-1-2-3-999998"/);
+    assert.match(stdout, /What if: Performing the operation "Remove local group" on target "S-1-5-21-1-2-3-999997"/);
+    assert.equal(get('remove-profile-missing'), 'ok', 'no profile for an unknown SID: nothing removed');
+    assert.equal(get('journal valid at end'), true);
+  });
+});
+
+/** The scenario setup.ps1's extracted functions run (see the describe above). No backticks or ${ in it. */
+const ACTIONS_SCENARIO = String.raw`
+$GuestsSid = 'S-1-5-32-546'
+function Emit($Name, $Value) { Write-Output ('TD-RESULT ' + (ConvertTo-Json -Compress -Depth 6 ([ordered]@{ name = $Name; value = $Value }))) }
+function Try-Run($Name, [scriptblock]$Block) { try { & $Block; Emit $Name 'ok' } catch { Emit $Name ('error: ' + $_.Exception.Message) } }
+function Aces($Path) {
+  $a = (Get-Item -LiteralPath $Path -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+  [ordered]@{ protected = $a.AreAccessRulesProtected; aces = @($a.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.IdentityReference.Value, $_.AccessControlType, (ConvertTo-Rights ([int]$_.FileSystemRights)), [int]$_.InheritanceFlags, [int]$_.PropagationFlags, $(if ($_.IsInherited) { 'inh' } else { 'exp' }) }) }
+}
+# Actions shaped as setup.ps1 receives them from the planner (JSON, then ConvertFrom-Json).
+function New-Act($Hash) { ($Hash | ConvertTo-Json -Depth 6) | ConvertFrom-Json }
+function Add-Unrelated($Path, $Inherit) {
+  $item = Get-Item -LiteralPath $Path -Force
+  $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-547'), 'Read', $Inherit, 'None', 'Allow')))
+  $item.SetAccessControl($acl)
+}
+Emit 'ps' $PSVersionTable.PSVersion.Major
+Emit 'elevated' ((New-Object System.Security.Principal.WindowsPrincipal ([System.Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator))
+
+# A journal as a resumed run loads it (ConvertFrom-Json), with the stand-in group recorded.
+$fresh = [pscustomobject][ordered]@{ schema = 2; computer = $Computer; account = $null; group = [ordered]@{ name = $Group; sid = $GuestsSid; nonce = 'a1b2c3' }; denyAces = @(); fileDenies = @(); folders = @(); credentialFile = $null; pending = $null }
+Save-State $fresh
+$State = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+
+# --- repository deny ---
+New-Item -ItemType Directory -Path (Join-Path $DenyRoot 'sub') -Force | Out-Null
+$child = Join-Path $DenyRoot 'sub\file.txt'
+[System.IO.File]::WriteAllText($child, 'x')
+Add-Unrelated $DenyRoot 'ContainerInherit, ObjectInherit'
+Try-Run 'add-deny-ace' { Invoke-SetupAction (New-Act @{ kind = 'add-deny-ace'; target = $DenyRoot; group = "$Computer\$Group"; description = 'test'; requiresElevation = $false }) $State $null }
+Emit 'deny-root-acl' (Aces $DenyRoot)
+Emit 'deny-child-acl' (Aces $child)
+$rec = @($State.denyAces)[0]
+Emit 'deny-test-ace' (Test-DenyAce (New-Act $rec))
+Try-Run 'remove-deny-ace' { Invoke-RemovalAction (New-Act @{ kind = 'remove-deny-ace'; target = $DenyRoot; ace = $rec; description = 'test'; requiresElevation = $false }) $State }
+Emit 'deny-root-acl-after' (Aces $DenyRoot)
+Emit 'deny-child-acl-after' (Aces $child)
+Emit 'denyAces-after' @($State.denyAces).Count
+
+# --- targeted file deny ---
+$creds = Join-Path $Root 'creds'
+New-Item -ItemType Directory -Path $creds | Out-Null
+$fileA = Join-Path $creds '.env.local'
+$fileB = Join-Path $creds 'debug.keystore'
+[System.IO.File]::WriteAllText($fileA, 'TD-CONTENT-A')
+[System.IO.File]::WriteAllText($fileB, 'TD-CONTENT-B')
+Add-Unrelated $fileA 'None'
+$inventory = [pscustomobject]@{ protectedFiles = [pscustomobject]@{ files = @([pscustomobject]@{ path = $fileA }, [pscustomobject]@{ path = $fileB }) } }
+$idA = Get-FileIdentity $fileA
+Try-Run 'add-file-deny-wrong-id' { Invoke-SetupAction (New-Act @{ kind = 'add-file-deny'; target = $fileA; group = $GuestsSid; fileId = '00000000-0000000000000000'; description = 'test'; requiresElevation = $false }) $State $null }
+Emit 'file-acl-after-refusal' (Aces $fileA)
+Try-Run 'add-file-deny' { Invoke-SetupAction (New-Act @{ kind = 'add-file-deny'; target = $fileA; group = $GuestsSid; fileId = $idA.fileId; description = 'test'; requiresElevation = $false }) $State $null }
+Emit 'file-acl' (Aces $fileA)
+Emit 'file-content-unchanged' ([System.IO.File]::ReadAllText($fileA) -eq 'TD-CONTENT-A')
+$frec = @($State.fileDenies | Where-Object { $_.path -ceq $fileA })[0]
+Emit 'file-recorded-id-matches' ($frec.fileId -eq $idA.fileId)
+Try-Run 'remove-file-deny' { Invoke-RemovalAction (New-Act @{ kind = 'remove-file-deny'; target = $fileA; ace = $frec; description = 'test'; requiresElevation = $false }) $State }
+Emit 'file-acl-after-remove' (Aces $fileA)
+$idB = Get-FileIdentity $fileB
+Try-Run 'add-file-deny-b' { Invoke-SetupAction (New-Act @{ kind = 'add-file-deny'; target = $fileB; group = $GuestsSid; fileId = $idB.fileId; description = 'test'; requiresElevation = $false }) $State $null }
+$brec = @($State.fileDenies | Where-Object { $_.path -ceq $fileB })[0]
+Remove-Item -LiteralPath $fileB -Force
+[System.IO.File]::WriteAllText($fileB, 'TD-CONTENT-B')
+Try-Run 'remove-file-deny-replaced' { Invoke-RemovalAction (New-Act @{ kind = 'remove-file-deny'; target = $fileB; ace = $brec; description = 'test'; requiresElevation = $false }) $State }
+Try-Run 'forget-file-deny-replaced' { Invoke-RemovalAction (New-Act @{ kind = 'forget-record'; record = 'file-deny'; target = $fileB; ace = $brec; description = 'test'; requiresElevation = $false }) $State }
+Emit 'fileDenies-after' @($State.fileDenies).Count
+
+# --- sandbox folders ---
+foreach ($f in @(@($SandboxRoot, $false, 'sandbox'), @((Join-Path $SandboxRoot 'runtime'), $true, 'runtime'), @((Join-Path $SandboxRoot 'work'), $false, 'work'))) {
+  $target = $f[0]; $grant = $f[1]; $label = $f[2]
+  Try-Run "create-folder $label" { Invoke-SetupAction (New-Act @{ kind = 'create-folder'; target = $target; grantGroupRead = $grant; description = 'test'; requiresElevation = $false }) $State $null }
+  if (Test-Path -LiteralPath $target) { Emit "acl $label" (Aces $target); Emit "folder-acl-test $label" (Test-FolderAcl $target) }
+}
+Try-Run 'create-folder again' { Invoke-SetupAction (New-Act @{ kind = 'create-folder'; target = (Join-Path $SandboxRoot 'work'); grantGroupRead = $false; description = 'test'; requiresElevation = $false }) $State $null }
+$outside = Join-Path $Root 'outside'
+New-Item -ItemType Directory -Path $outside | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $outside 'keep.txt'), 'keep')
+$link = Join-Path $SandboxRoot 'work\link'
+cmd /c mklink /J "$link" "$outside" | Out-Null
+Try-Run 'remove-folder with link' { Invoke-RemovalAction (New-Act @{ kind = 'remove-folder'; target = (Join-Path $SandboxRoot 'work'); description = 'test'; requiresElevation = $false }) $State }
+Emit 'link target intact' (Test-Path -LiteralPath (Join-Path $outside 'keep.txt'))
+cmd /c rmdir "$link" | Out-Null
+foreach ($label in 'runtime', 'work', 'sandbox') {
+  $target = if ($label -eq 'sandbox') { $SandboxRoot } else { Join-Path $SandboxRoot $label }
+  Try-Run "remove-folder $label" { Invoke-RemovalAction (New-Act @{ kind = 'remove-folder'; target = $target; description = 'test'; requiresElevation = $false }) $State }
+}
+Emit 'sandbox gone' (-not (Test-Path -LiteralPath $SandboxRoot))
+Emit 'folders-after' @($State.folders).Count
+
+# --- membership (never changes anything: -WhatIf, and skipped when elevated) ---
+$elevated = (New-Object System.Security.Principal.WindowsPrincipal ([System.Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $elevated) {
+  $me = Get-LocalUser -Name $Account
+  $State.account = [pscustomobject]@{ name = $Account; sid = $me.SID.Value; nonce = 'd4e5f6' }
+  $before = @(Get-MemberSids 'Guests') -join ','
+  $WhatIfPreference = $true
+  Try-Run 'add-member-whatif' { Invoke-SetupAction (New-Act @{ kind = 'add-member'; target = "$Computer\$Account"; group = $GuestsSid; description = 'test'; requiresElevation = $true }) $State $null }
+  Try-Run 'pre-fix-binding' { Add-LocalGroupMember -SID $GuestsSid -Member $me.SID }
+  $WhatIfPreference = $false
+  Emit 'guests-unchanged' ((@(Get-MemberSids 'Guests') -join ',') -eq $before)
+  $State.account = $null
+}
+# A membership failure after its intent was journaled (as the main loop does): the journal stays pending.
+$State.account = [pscustomobject]@{ name = $Account; sid = 'S-1-5-21-1-2-3-999998'; nonce = 'd4e5f6' }
+$act = New-Act @{ kind = 'add-member'; target = "$Computer\$Account"; group = 'S-1-5-21-1-2-3-999999'; description = 'test'; requiresElevation = $true }
+$State.pending = [ordered]@{ kind = $act.kind; target = $act.target; nonce = $null; startedAt = [DateTime]::UtcNow.ToString('o') }
+Save-State $State
+Try-Run 'member-failure' { Invoke-SetupAction $act $State $null }
+Emit 'journal-after-failure' ([System.IO.File]::ReadAllText($StateFile))
+
+# --- rollback cmdlets bind their SID parameters (unknown principals; -WhatIf) ---
+$WhatIfPreference = $true
+$State.account = [pscustomobject]@{ name = 'td-missing'; sid = 'S-1-5-21-1-2-3-999998'; nonce = 'd4e5f6' }
+Try-Run 'remove-profile-missing' { Invoke-RemovalAction (New-Act @{ kind = 'remove-profile'; target = 'C:\Users\td-missing'; sid = 'S-1-5-21-1-2-3-999998'; description = 'test'; requiresElevation = $true }) $State }
+Try-Run 'remove-user-missing' { Invoke-RemovalAction (New-Act @{ kind = 'remove-user'; target = "$Computer\td-missing"; sid = 'S-1-5-21-1-2-3-999998'; description = 'test'; requiresElevation = $true }) $State }
+$State.group = [pscustomobject]@{ name = 'td-missing-g'; sid = 'S-1-5-21-1-2-3-999997'; nonce = 'a1b2c3' }
+Try-Run 'remove-group-missing' { Invoke-RemovalAction (New-Act @{ kind = 'remove-group'; target = "$Computer\td-missing-g"; sid = 'S-1-5-21-1-2-3-999997'; description = 'test'; requiresElevation = $true }) $State }
+$WhatIfPreference = $false
+$State.pending = $null
+Save-State $State
+Emit 'journal valid at end' ($null -ne (Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json))
+`;
