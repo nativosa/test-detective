@@ -290,15 +290,14 @@ The investigating agent must not see `truth.json`, these docs, eval code, or the
 
 A clean audit means no leak was observed, not that none happened.
 
-### OS-enforced sandbox (R4b Step 1D, foundation only; not active)
+### OS-enforced sandbox (R4b Step 1D; validated once, not wired into `live.ts`)
 
 The planned R4 boundary: the investigator's Claude Code process (with its tools and the MCP server) runs as a dedicated standard Windows account, `td-eval`, and Windows checks every file access whatever the path spelling. The trusted host keeps the SDK, the truths, the canaries, the transcript and scoring. Steps 1D.1 and 1D.1B (security corrections after the 1D.1A audit) add the offline pieces only; Step 1D.2E narrowed the deny to the repository (offline as well). **No account exists, no ACL was changed, nothing is wired into `live.ts`, and no check has run under another identity.** The first real `-Apply` (2026-12-14) created only the group `td-eval-sandbox` and then failed on the journal's confirmation save. Windows PowerShell 5.1 passed `$null` to `File.Replace` as `""`. `Save-State` now passes `[NullString]::Value`, and a regression test runs the script's own `Save-State` in 5.1 on a disposable journal. The journal keeps the `create-group` pending, so the next plan adopts the group by its SID and nonce rather than creating it again. The second attempt adopted the group and created the user `td-eval` with its stored credential. It then failed to add the user to `Users`: `-Member` takes `LocalPrincipal[]`, which Windows PowerShell 5.1 can't convert from the `SecurityIdentifier` that was passed. The fix passes the `LocalUser` object. With `add-member` pending, both memberships are re-planned.
   - **Integration tests (`setup.ps1 action functions on disposable paths`)** run every function of `setup.ps1`, extracted at test time, in Windows PowerShell 5.1. The built-in empty `Guests` group stands in for the sandbox group, on disposable paths only. They cover the repository deny and its propagation and removal, the file deny (refusal of a changed identity, removal, refusal of a replaced file), the protected folders (refusal when existing, link guard, removal), the journal writer, and the binding of membership and rollback cmdlets under `-WhatIf`. **Untested here, because they need elevation:** creating or deleting the group and the user, a real membership change, and deleting a profile.
 
-**Status: offline foundation only.**
-- OS-level isolation is not active and not verified.
-- Cross-account process launching, real ACL enforcement and the account's authentication are untested.
-- Live R4 evaluation stays blocked until Step 1D.2 has set up the account and `check --account` has passed.
+**Status: installed and validated once (2026-12-15, "Windows isolation validation" below); not wired into `live.ts`.** The history above describes how the installation got there.
+- One real `check --account` passed. That is one observation of the current configuration, not a guarantee against later drift.
+- Live R4 evaluation stays blocked until `live.ts` launches investigations through this sandbox.
 - Since Step 1D.2E (Strategy B, approved in principle) the deny covers **only this repository** (`C:\GIT\test-detective`), not `C:\GIT`. The earlier `C:\GIT`-wide design would have propagated an ACE over about 261,700 items of unrelated repositories (2026-12-14). The narrower scope relies on the sibling-copy search below. Its `-Apply` still needs separate approval.
 - The evaluation account keeps ordinary user access to the other repositories under `C:\GIT`. Sensitive-looking files there that it could read make `-Verify` fail (below), so no investigator may launch until they are protected or moved.
 - **Security limitations (Step 1D.2F). The sandbox is not fully isolated:**
@@ -462,7 +461,7 @@ The planned R4 boundary: the investigator's Claude Code process (with its tools 
   - Attempt IDs are unique by construction: labels are checked before anything is created. This fixes the 1D.1A finding where two checks shared `temp-list` and one could mask the other.
   - `--account` compares the staged runtime with a manifest built from the repo at that moment, never only with the manifest stored beside the copy.
   - `--self` runs the probe as the developer in temp folders to test the machinery. It must end BLOCKER and proves nothing about isolation.
-  - **Shadow copies (`shadow.ts`, `scripts/eval-sandbox/vss-inventory.ps1`, `shadow-record.ts`; wired into `check --account` in Step 1D.2B, offline only, not run across accounts yet).** A copy keeps the ACLs from when it was taken, so a copy from before the deny may still grant read. Three questions are kept apart:
+  - **Shadow copies (`shadow.ts`, `scripts/eval-sandbox/vss-inventory.ps1`, `shadow-record.ts`; wired into `check --account` in Step 1D.2B; first passed across accounts on 2026-12-15).** A copy keeps the ACLs from when it was taken, so a copy from before the deny may still grant read. Three questions are kept apart:
     - **A.** Does a copy contain the repo?
     - **B.** Does it hold the earlier ACLs?
     - **C.** Can the account read through it?
@@ -540,6 +539,30 @@ The planned R4 boundary: the investigator's Claude Code process (with its tools 
 - that Windows propagates the deny to every inheriting item (verified structurally by `-Verify`, effectively by `check --account`);
 - whether Claude Code accepts a read-only workspace (fallback: grant Modify; the workspace integrity check still applies);
 - the separate Claude login in the account's profile.
+
+The validation below confirmed the first four for the probe. The last two need a real investigator session.
+
+#### Windows isolation validation (R4b, 2026-12-15)
+
+The third real `check --account` (run `65f5770b…`, at commit `f1fa5ca` with the runtime restaged from it), finalized with the after-inventory: **PASS, 43 passed, 0 failed, 0 inconclusive.** `setup.ps1 -Verify` then passed every check (exit 0).
+- **Identity:** the probe ran as the evaluation account, not the developer, with a standard-user token: 11 groups observed, the sandbox group present, Administrators absent. The profile and environment were isolated, with no auth variables.
+- **Repository:** Windows denied every read of the protected sentinel across the tested spellings: long, 8.3, forward slashes, `\\?\`, `\\.\`, the three loopback UNC forms, and a junction. Writing to and listing the repository root, and listing `evals\scenarios`, were denied too.
+- **Runtime:** writing to the staged runtime was denied.
+- **Teardown:** passed, with no leftover process of the account.
+- **Shadow copies:**
+  - the before and after inventories were complete and identical, with one shadow copy taken earlier that day;
+  - that copy was taken after the deny was applied, so it carries the deny;
+  - the restricted read of the control file through it was denied (`EPERM`).
+- **Unchanged:** the replacement historical baseline (269/269 files), the 14 snapshots and scorer v12.
+
+The inputs (pending record, both inventories, observed token) and the recomputed finalization were archived privately with a SHA-256 manifest before the pending record was discarded. They stay outside the repository.
+
+**Remaining limitations:**
+- OS-level write access to the sibling repositories under `C:\GIT` is unresolved (see "Security limitations" above).
+- The four privately listed credential files were verified structurally by `-Verify` (the exact deny ACE, effective for read and write), but the probe didn't attempt them.
+- The ground truth is public on GitHub, so the benchmark can't be fully blind.
+- `live.ts` is not connected to this sandbox; no investigator has run under the account.
+- The PASS is one completed observation. Later changes to ACLs, group membership, shadow copies or the runtime need `-Verify` and, where they affect enforcement, a new `check --account`.
 
 ## Live adapter (2.5.2c)
 
