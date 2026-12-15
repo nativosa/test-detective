@@ -398,9 +398,16 @@ describe('account check: integrity attempts, token integrity, the Low-label scan
     assert.equal(judgeToken([group('S-1-16-8192')], null).some((i) => i.id === 'token-integrity'), false, 'not judged without an expectation (self mode)');
   });
 
-  test('the Low-label scan: any Low object fails, an incomplete scan is inconclusive, a clean complete scan passes', () => {
-    assert.equal(lowLabelItem('C:\\GIT', { lines: 9, lowItems: ['C:\\GIT\\x Mandatory Label\\Low Mandatory Level:(NW)'], errors: 0, complete: true }).status, 'fail');
-    assert.equal(lowLabelItem('C:\\GIT', { lines: 9, lowItems: [], errors: 2, complete: false }).status, 'inconclusive');
-    assert.equal(lowLabelItem('C:\\GIT', { lines: 9, lowItems: [], errors: 0, complete: true }).status, 'pass');
+  test('the Low-label scan: any Low object fails (even in an incomplete scan), an incomplete scan is inconclusive, a clean complete scan passes', () => {
+    const clean = { objects: 9, lowItems: [], errors: 0, retried: 0, recovered: 0, complete: true, problems: [] };
+    const low = ['C:\\GIT\\x Mandatory Label\\Low Mandatory Level:(NW)'];
+    assert.equal(lowLabelItem('C:\\GIT', { ...clean, lowItems: low }).status, 'fail');
+    assert.equal(lowLabelItem('C:\\GIT', { ...clean, lowItems: low, complete: false, problems: ['icacls timed out'] }).status, 'fail', 'a Low object found before the scan broke still fails');
+    const incomplete = lowLabelItem('C:\\GIT', { ...clean, errors: 2, retried: 1, complete: false, problems: ['a long-path re-listing did not verify: 1 objects failed again'] });
+    assert.equal(incomplete.status, 'inconclusive');
+    assert.match(incomplete.detail, /failed again/);
+    assert.equal(lowLabelItem('C:\\GIT', { ...clean, problems: ['inconsistent'] }).status, 'inconclusive', 'problems alone never pass');
+    assert.equal(lowLabelItem('C:\\GIT', { ...clean, errors: 23, retried: 4, recovered: 4 }).status, 'pass', 'long-path failures that were all re-read pass');
+    assert.equal(lowLabelItem('C:\\GIT', clean).status, 'pass');
   });
 });

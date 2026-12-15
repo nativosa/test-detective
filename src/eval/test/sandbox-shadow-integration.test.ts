@@ -159,7 +159,7 @@ async function workflow(t: TestContext, options: { before?: unknown; probe?: Fak
       for (const dir of Object.values(targets)) mkdirSync(dir);
       return targets;
     },
-    lowLabelScan: async () => ({ lines: 10, lowItems: [], errors: 0, complete: true }),
+    lowLabelScan: async () => ({ objects: 10, lowItems: [], errors: 0, retried: 0, recovered: 0, complete: true, problems: [] }),
     checkSetup,
     runScript,
     committedHashes: async () => [COMMITTED],

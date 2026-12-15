@@ -597,6 +597,17 @@ Low integrity therefore closes the sibling-repository write gap without changing
 4. Have the account sign in to Claude separately.
 5. Run `check --claude-init`.
 
+**Long paths in the label scan.** icacls can't open an object whose path is longer than MAX_PATH (260 characters). It reports that object and lists nothing below it. On 2026-12-15 a sibling project's build cache produced 23 such failures, which made the scan incomplete. The scan therefore makes one plain pass and then lists only the failed long-path objects (whole subtrees for folders) again through `\\?\`.
+
+One earlier whole-tree `\\?\` listing took 76 minutes. A per-folder comparison the same day didn't reproduce that: outside the long paths, both forms listed the same objects in the same time. Re-listing only the failures keeps the cost bounded either way.
+
+The result counts as complete only if:
+- the objects parsed and the errors reported match icacls's own `Successfully processed` / `Failed processing` summary;
+- every failure was a path-length error on a path of at least 248 characters;
+- every re-listing starts at its target and reports no failure.
+
+Anything else is INCONCLUSIVE. A Low object fails the check even when the scan is incomplete. With the fix, the scan of `C:\GIT` took 261 s: 23 failures, 16 subtrees listed again, all verified, no Low objects.
+
 **Not verified:**
 - Claude Code under the account at Low: config writes, OAuth refresh, Git Bash, the MCP server.
 - That the SDK protocol survives the relay with a real CLI.

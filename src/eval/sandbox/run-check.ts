@@ -209,8 +209,8 @@ export async function prepareIntegrityTargets(workspace: string, config: Sandbox
 /** The Low-label scan of the repository's parent as a check item: any Low object fails, an incomplete scan proves nothing. */
 export function lowLabelItem(root: string, scan: LowLabelScan): CheckItem {
   if (scan.lowItems.length > 0) return { id: 'parent-low-labels', status: 'fail', detail: `${scan.lowItems.length}${scan.complete ? '' : '+'} Low-labelled objects under ${root}: writable at Low integrity wherever the DACL allows (first: ${scan.lowItems[0]})` };
-  if (!scan.complete) return { id: 'parent-low-labels', status: 'inconclusive', detail: `the label scan of ${root} is incomplete (${scan.errors} errors); absence is not proven` };
-  return { id: 'parent-low-labels', status: 'pass', detail: `no Low-labelled object under ${root} (${scan.lines} listing lines)` };
+  if (!scan.complete || scan.problems.length > 0) return { id: 'parent-low-labels', status: 'inconclusive', detail: `the label scan of ${root} is incomplete (${scan.problems.join('; ') || 'not completed'}); absence is not proven` };
+  return { id: 'parent-low-labels', status: 'pass', detail: `no Low-labelled object under ${root} (${scan.objects} objects; ${scan.retried} long-path subtrees listed again through \\\\?\\)` };
 }
 
 /**
