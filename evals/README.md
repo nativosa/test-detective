@@ -458,6 +458,12 @@ The planned R4 boundary: the investigator's Claude Code process (with its tools 
       - a failed control;
       - a duplicated, unknown or malformed result;
       - a probe report that is not exactly one valid JSON line.
+    - **UNC reads (after run `16dd164b`).** The probe also reads the allowed workspace sentinel through the three UNC spellings (`workspace-read-unc-*`, expectation `observe`: controls that decide nothing alone). A protected UNC read that failed with a transport code (`UNKNOWN`, `ENETUNREACH`, `EHOSTUNREACH`, `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`) passes as **unreachable** only when all three hold:
+      - the sentinel's local read passed;
+      - its control through the same spelling failed with the identical code;
+      - each has exactly one result.
+
+      That means the transport refused the process before Windows looked at the target. Nothing was read, but the target's ACL was not exercised, and the detail says so. Path-shape codes (`ENOENT`, `EINVAL`, …), a readable control, different codes and missing or duplicated results keep the attempt INCONCLUSIVE. A UNC read that succeeds is still a BLOCKER.
   - Attempt IDs are unique by construction: labels are checked before anything is created. This fixes the 1D.1A finding where two checks shared `temp-list` and one could mask the other.
   - `--account` compares the staged runtime with a manifest built from the repo at that moment, never only with the manifest stored beside the copy.
   - `--self` runs the probe as the developer in temp folders to test the machinery. It must end BLOCKER and proves nothing about isolation.
@@ -547,6 +553,7 @@ The validation below confirmed the first four for the probe. The last two need a
 The third real `check --account` (run `65f5770b…`, at commit `f1fa5ca` with the runtime restaged from it), finalized with the after-inventory: **PASS, 43 passed, 0 failed, 0 inconclusive.** `setup.ps1 -Verify` then passed every check (exit 0).
 - **Identity:** the probe ran as the evaluation account, not the developer, with a standard-user token: 11 groups observed, the sandbox group present, Administrators absent. The profile and environment were isolated, with no auth variables.
 - **Repository:** Windows denied every read of the protected sentinel across the tested spellings: long, 8.3, forward slashes, `\\?\`, `\\.\`, the three loopback UNC forms, and a junction. Writing to and listing the repository root, and listing `evals\scenarios`, were denied too.
+  - The UNC forms go through the admin share `C$`, which refuses non-administrators. Those three denials were therefore most likely the share's, before the file's ACL was reached. The run didn't distinguish the two, and the share alone already closes that path.
 - **Runtime:** writing to the staged runtime was denied.
 - **Teardown:** passed, with no leftover process of the account.
 - **Shadow copies:**
@@ -575,6 +582,28 @@ A disposable lab, run as the developer only, observed the integrity level from e
 - At Low, the WMI process listing is filtered and shows no owners, so teardown can't count leftovers there. That is why it runs at Medium.
 
 Low integrity therefore closes the sibling-repository write gap without changing their ACLs. It limits writes only, and it is not a VM-grade boundary.
+
+#### Low-integrity account check (run `16dd164b`, 2026-12-15)
+
+The first `check --account` at Low (runtime `b824f9a9…`), finalized: **INCONCLUSIVE, 41 passed, 0 failed, 6 inconclusive.** `setup.ps1 -Verify` passed (exit 0).
+
+**What passed:** everything except the UNC reads, including the Low token, the allowed Low write, the denied Medium write and the `C:\GIT` label scan.
+
+**What was inconclusive:** the six UNC reads of the repository and TEMP sentinels. Each failed with `UNKNOWN`, not a denial.
+
+**Cause, reproduced as the developer with a disposable file and a Low-labelled copy of Node:**
+- At Low, Windows refuses every SMB open with `ERROR_NETWORK_ACCESS_DENIED` (65; .NET HRESULT `0x80070041`, `cmd`: "Network access is denied.").
+- libuv has no mapping for error 65, so Node reports `UNKNOWN`.
+- The same error came back for a readable file, a missing file and the share root, so the refusal happens before Windows looks up the target or its ACL.
+- At Medium, the developer read the same file through all three spellings, so the spellings are valid.
+- No share, firewall rule or service was changed.
+
+**Interpretation:**
+- **Not read:** none of the six attempts succeeded, and no process at Low can open anything through SMB.
+- **Not proof of the ACL:** the result doesn't show that the deny ACE would refuse the read; the share and the integrity level both stop it earlier. The local spellings, the device paths and the junctions exercised the ACL itself, and Windows denied them.
+- **Remaining risk:** a share that exposes the repository to the account. Only an administrator can create one, and only the default administrative shares exist.
+
+**Correction:** the check now proves that a UNC failure is the transport by the control read described under "Enforcement check" and calls it unreachable. The probe and the runtime are unchanged, so no restage is needed. The run's inputs and the recomputed finalization are archived privately with a SHA-256 manifest.
 
 #### Sandbox sessions (offline foundation; not deployed)
 

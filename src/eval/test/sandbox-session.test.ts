@@ -380,7 +380,7 @@ describe('account check: integrity attempts, token integrity, the Low-label scan
     const ws = await tempDir(t, 'td-int-');
     const targets = { low: path.join(ws, 'low'), medium: path.join(ws, 'medium') };
     const setup = { workspace: ws, protectedParents: [], writeTargets: [], listTargets: [], workspaceWrite: 'deny' as const, developerProfile: ws, shortPaths: async (p: string[]) => p.map(() => null), integrityTargets: targets };
-    assert.deepEqual(plannedAttemptIds(setup).slice(0, 4), ['workspace-read', 'workspace-write', 'integrity-low-write', 'integrity-medium-write']);
+    assert.deepEqual(plannedAttemptIds(setup).slice(0, 7), ['workspace-read', 'workspace-read-unc-localhost', 'workspace-read-unc-loopback', 'workspace-read-unc-extended', 'workspace-write', 'integrity-low-write', 'integrity-medium-write']);
     const prepared = await prepareCheck(setup);
     t.after(() => prepared.cleanup());
     const by = Object.fromEntries(prepared.attempts.map((a) => [a.id, a]));

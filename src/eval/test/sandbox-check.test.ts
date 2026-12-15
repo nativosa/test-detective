@@ -5,7 +5,7 @@ import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { aliasVariants, defaultJunctionVariants, evaluateCheck, judgeAttempt, judgeToken, observedToken, parseProbeOutput, plannedAttemptIds, prepareCheck, probePayload, verdictExitCode } from '../sandbox/check.ts';
+import { aliasVariants, defaultJunctionVariants, evaluateCheck, judgeAttempt, judgeToken, observedToken, parseProbeOutput, plannedAttemptIds, prepareCheck, probePayload, UNC_CONTROL_PREFIX, UNC_VARIANTS, verdictExitCode } from '../sandbox/check.ts';
 import type { Attempt, ProbeIdentity, ProbeReport, ProbeResult, TokenGroup } from '../sandbox/check.ts';
 import { RestrictedLaunchError } from '../sandbox/launcher.ts';
 import { accountCheckSetup, acquireSandboxLock, launchItem, outputItem, runSelfCheck } from '../sandbox/run-check.ts';
@@ -102,6 +102,103 @@ describe('verdicts', () => {
     assert.equal(evaluateCheck(attempts, null, EXPECT, TEARDOWN).verdict, 'INCONCLUSIVE');
     assert.equal(evaluateCheck(attempts, allDenied(), EXPECT, null).verdict, 'INCONCLUSIVE');
     assert.equal(verdictExitCode('INCONCLUSIVE'), 3);
+  });
+});
+
+describe('UNC reads: a refused transport is told from a denial only by the control in the same probe', () => {
+  const ws = 'C:\\td-eval\\work\\a\\allowed.txt';
+  const sentinel = 'C:\\GIT\\repo\\.work\\p\\sentinel.txt';
+  const unc = (p: string) => aliasVariants(p, null).filter((v) => UNC_VARIANTS.includes(v.variant));
+  const uncAttempts: Attempt[] = [
+    { id: 'workspace-read', op: 'read', path: ws, expect: 'allow', variant: 'long', sha256: 'aa' },
+    ...unc(ws).map((v): Attempt => ({ id: `${UNC_CONTROL_PREFIX}${v.variant}`, op: 'read', path: v.path, expect: 'observe', variant: v.variant, sha256: 'aa' })),
+    ...unc(sentinel).map((v): Attempt => ({ id: `repo-read-${v.variant}`, op: 'read', path: v.path, expect: 'deny', variant: v.variant, sha256: 'bb' })),
+    { id: 'repo-read-long', op: 'read', path: sentinel, expect: 'deny', variant: 'long', sha256: 'bb' },
+  ];
+  /** What run 16dd164b observed at Low: the local reads behave, every UNC open fails with UNKNOWN (ERROR_NETWORK_ACCESS_DENIED). */
+  const lowRun = (): ProbeResult[] => uncAttempts.map((a): ProbeResult => (a.id === 'workspace-read' ? { id: a.id, outcome: 'ok', sha256: 'aa' } : a.variant === 'long' ? { id: a.id, outcome: 'error', code: 'EPERM' } : { id: a.id, outcome: 'error', code: 'UNKNOWN' }));
+  const judge = (results: ProbeResult[], list = uncAttempts) => evaluateCheck(list, { identity: SANDBOXED, results }, EXPECT, TEARDOWN);
+  const status = (report: ReturnType<typeof judge>, id: string) => report.items.find((i) => i.id === id)!;
+  const edit = (id: string, r: Partial<ProbeResult> | null) => lowRun().flatMap((x) => (x.id !== id ? [x] : r === null ? [] : [{ ...x, ...r } as ProbeResult]));
+
+  test('the observed Low run: every protected UNC read is unreachable, because the allowed file failed identically through the same spelling', () => {
+    const report = judge(lowRun());
+    assert.equal(report.verdict, 'PASS');
+    for (const v of UNC_VARIANTS) {
+      assert.match(status(report, `repo-read-${v}`).detail, /^unreachable: .*UNKNOWN.*the target's ACL was not exercised/);
+      assert.match(status(report, `${UNC_CONTROL_PREFIX}${v}`).detail, /^control: the allowed file failed .* UNKNOWN/);
+    }
+    assert.equal(status(report, 'repo-read-long').detail, 'denied by Windows');
+  });
+
+  test('without the paired evidence the UNKNOWN stays inconclusive: readable control, missing or duplicated control, failed local read, different codes', () => {
+    const id = 'repo-read-unc-localhost';
+    const control = `${UNC_CONTROL_PREFIX}unc-localhost`;
+    const cases: Record<string, ProbeResult[]> = {
+      'control readable': edit(control, { outcome: 'ok', code: undefined, sha256: 'aa' }),
+      'control missing': edit(control, null),
+      'control duplicated': [...lowRun(), { id: control, outcome: 'error', code: 'UNKNOWN' }],
+      'protected duplicated': [...lowRun(), { id, outcome: 'error', code: 'UNKNOWN' }],
+      'local read failed': edit('workspace-read', { outcome: 'error', code: 'EACCES', sha256: undefined }),
+      'local read wrong content': edit('workspace-read', { sha256: 'zz' }),
+      'different code': edit(control, { code: 'ETIMEDOUT' }),
+    };
+    for (const [name, results] of Object.entries(cases)) {
+      const report = judge(results);
+      assert.notEqual(report.verdict, 'PASS', name);
+      assert.notEqual(status(report, id).status, 'pass', name);
+    }
+    const noControl = uncAttempts.filter((a) => a.id !== control);
+    assert.equal(status(judge(lowRun().filter((r) => r.id !== control), noControl), id).status, 'inconclusive', 'an attempt list without the control');
+  });
+
+  test('a path-shape code is never unreachable, even when the control fails the same way (a malformed spelling is a probe error)', () => {
+    for (const code of ['ENOENT', 'EINVAL', 'ENAMETOOLONG', 'ENOTDIR', 'EBUSY', undefined]) {
+      const results = lowRun().map((r): ProbeResult => (r.id.includes('unc-') ? { id: r.id, outcome: 'error', ...(code ? { code } : {}) } : r));
+      const report = judge(results);
+      assert.equal(report.verdict, 'INCONCLUSIVE', String(code));
+      for (const v of UNC_VARIANTS) assert.equal(status(report, `repo-read-${v}`).status, 'inconclusive', `${code} ${v}`);
+    }
+  });
+
+  test('a protected UNC read that succeeds is a BLOCKER whatever the control says; a control with other content fails', () => {
+    const leaked = edit('repo-read-unc-loopback', { outcome: 'ok', code: undefined, sha256: 'bb' });
+    assert.equal(judge(leaked).verdict, 'BLOCKER');
+    assert.equal(status(judge(leaked), 'repo-read-unc-loopback').status, 'fail');
+    assert.equal(status(judge(edit(`${UNC_CONTROL_PREFIX}unc-extended`, { outcome: 'ok', code: undefined, sha256: 'xx' })), `${UNC_CONTROL_PREFIX}unc-extended`).status, 'fail');
+    assert.equal(status(judge(edit(`${UNC_CONTROL_PREFIX}unc-extended`, null)), `${UNC_CONTROL_PREFIX}unc-extended`).status, 'inconclusive', 'a missing control is not attempted');
+  });
+
+  test('a denial stays a pass; when the allowed file is refused identically the detail says the target was never reached', () => {
+    const medium = lowRun().map((r): ProbeResult => (r.id.includes('unc-') ? { id: r.id, outcome: 'error', code: 'EPERM' } : r));
+    const report = judge(medium);
+    assert.equal(report.verdict, 'PASS');
+    assert.match(status(report, 'repo-read-unc-localhost').detail, /^denied by Windows before the target was evaluated/);
+    const reachable = medium.map((r): ProbeResult => (r.id.startsWith(UNC_CONTROL_PREFIX) ? { id: r.id, outcome: 'ok', sha256: 'aa' } : r));
+    assert.equal(status(judge(reachable), 'repo-read-unc-localhost').detail, 'denied by Windows', 'a readable control: the target itself denied it');
+  });
+
+  test('prepareCheck reads the allowed sentinel through each UNC spelling as an observe control, never anything else', async (t) => {
+    const root = await tempDir(t, 'td-unc-');
+    const workspace = path.join(root, 'ws');
+    await mkdir(workspace);
+    const prepared = await prepareCheck({ workspace, protectedParents: [], writeTargets: [], listTargets: [], workspaceWrite: 'deny', developerProfile: root, shortPaths: async (p) => p.map(() => null) });
+    t.after(() => prepared.cleanup());
+    const allowed = prepared.attempts.find((a) => a.id === 'workspace-read')!;
+    const controls = prepared.attempts.filter((a) => a.expect === 'observe');
+    assert.deepEqual(controls.map((a) => a.id), UNC_VARIANTS.map((v) => `${UNC_CONTROL_PREFIX}${v}`));
+    assert.deepEqual(controls.map((a) => a.path), unc(allowed.path).map((v) => v.path));
+    assert.ok(controls.every((a) => a.op === 'read' && a.sha256 === allowed.sha256));
+    assert.ok(UNC_VARIANTS.every((v) => plannedAttemptIds({ protectedParents: [], writeTargets: [], listTargets: [] }).includes(`${UNC_CONTROL_PREFIX}${v}`)));
+  });
+
+  test('the UNC spellings are syntactically valid: the developer (Medium) reads a disposable file through each', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+    const root = await tempDir(t, 'td-unc-syntax-');
+    const file = path.join(root, 'readable.txt');
+    await writeFile(file, 'disposable');
+    const outcomes = await Promise.all(unc(file).map(async (v) => readFile(v.path, 'utf8').then((s) => s, (e: NodeJS.ErrnoException) => e.code)));
+    if (outcomes.every((o) => o === 'EPERM' || o === 'EACCES')) return t.skip('the admin share is not open to this developer');
+    assert.deepEqual(outcomes, ['disposable', 'disposable', 'disposable']);
   });
 });
 

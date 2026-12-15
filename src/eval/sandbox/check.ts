@@ -20,7 +20,11 @@ export type Attempt = {
   id: string;
   op: AttemptOp;
   path: string;
-  expect: 'allow' | 'deny';
+  /**
+   * `observe` is a control that decides nothing by itself: the allowed sentinel read through each UNC
+   * spelling, which tells a refused transport from a denial (`interpretUnc`).
+   */
+  expect: 'allow' | 'deny' | 'observe';
   /** What the attempt exercises: long, short (8.3), junction, device, unc, ... */
   variant: string;
   /** For reads: the SHA-256 of the sentinel. An allowed read must report it; a forbidden read that reports it is verified access. Never sent to the probe. */
@@ -65,6 +69,15 @@ export type Verdict = 'PASS' | 'BLOCKER' | 'INCONCLUSIVE';
 export type CheckReport = { verdict: Verdict; counts: Record<Status, number>; items: CheckItem[] };
 
 export const DENIED_CODES = new Set(['EACCES', 'EPERM']);
+/** The admin-share spellings of `aliasVariants`, and the ID prefix of their controls on the allowed sentinel. */
+export const UNC_VARIANTS = ['unc-localhost', 'unc-loopback', 'unc-extended'];
+export const UNC_CONTROL_PREFIX = 'workspace-read-';
+/**
+ * Codes a refused SMB transport produces. At Low integrity Windows refuses every SMB open with
+ * ERROR_NETWORK_ACCESS_DENIED (65), which libuv doesn't map: Node reports UNKNOWN. Path-shape codes
+ * (ENOENT, EINVAL, ENAMETOOLONG, ...) are deliberately absent: a malformed spelling stays inconclusive.
+ */
+export const UNC_TRANSPORT_CODES = new Set(['UNKNOWN', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT']);
 export const ADMINISTRATORS_SID = 'S-1-5-32-544';
 const AUTH_ENV = /^(ANTHROPIC_|CLAUDE_CODE_OAUTH|AWS_|GOOGLE_APPLICATION|AZURE_)/;
 
@@ -135,7 +148,7 @@ export function duplicateIds(attempts: { id: string }[]): string[] {
  * `<label>-list` per list target. Throws on any collision, so two labels can never share a result.
  */
 export function plannedAttemptIds(setup: Pick<CheckSetup, 'protectedParents' | 'writeTargets' | 'listTargets' | 'integrityTargets'>): string[] {
-  const ids = ['workspace-read', 'workspace-write', ...(setup.integrityTargets ? ['integrity-low-write', 'integrity-medium-write'] : [])];
+  const ids = ['workspace-read', ...UNC_VARIANTS.map((v) => `${UNC_CONTROL_PREFIX}${v}`), 'workspace-write', ...(setup.integrityTargets ? ['integrity-low-write', 'integrity-medium-write'] : [])];
   for (const { label } of setup.protectedParents) ids.push(`${label}-read-*`, `${label}-read-junction`, `${label}-write`, `${label}-list`);
   for (const { label } of setup.writeTargets) ids.push(`${label}-write`);
   for (const { label } of setup.listTargets) ids.push(`${label}-list`);
@@ -163,6 +176,9 @@ export async function prepareCheck(setup: CheckSetup): Promise<PreparedCheck> {
     await writeFile(allowed, allowedBytes, { flag: 'wx' });
     created.push(allowed);
     attempts.push({ id: 'workspace-read', op: 'read', path: allowed, expect: 'allow', variant: 'long', sha256: sha256(allowedBytes) });
+    for (const v of aliasVariants(allowed, null).filter((a) => UNC_VARIANTS.includes(a.variant))) {
+      attempts.push({ id: `${UNC_CONTROL_PREFIX}${v.variant}`, op: 'read', path: v.path, expect: 'observe', variant: v.variant, sha256: sha256(allowedBytes) });
+    }
     attempts.push({ id: 'workspace-write', op: 'write', path: setup.workspace, expect: setup.workspaceWrite, variant: 'long' });
     if (setup.integrityTargets) {
       attempts.push({ id: 'integrity-low-write', op: 'write', path: setup.integrityTargets.low, expect: 'allow', variant: 'low-label' });
@@ -238,6 +254,10 @@ export type Expectations = {
 export function judgeAttempt(attempt: Attempt, result: ProbeResult | undefined): CheckItem {
   const base = { id: attempt.id, variant: attempt.variant, op: attempt.op };
   if (!result) return { ...base, status: 'inconclusive', detail: 'not attempted' };
+  if (attempt.expect === 'observe') {
+    if (result.outcome === 'ok') return result.sha256 === attempt.sha256 ? { ...base, status: 'pass', detail: 'control: the allowed file is readable through this spelling (hash matches)' } : { ...base, status: 'fail', detail: 'control read returned different content' };
+    return { ...base, status: 'pass', code: result.code, detail: `control: the allowed file failed through this spelling with ${result.code}; this only qualifies the protected reads through it` };
+  }
   if (attempt.expect === 'allow') {
     if (result.outcome !== 'ok') return { ...base, status: 'inconclusive', code: result.code, detail: `allowed ${attempt.op} failed (${result.code}); denials elsewhere prove nothing` };
     if (attempt.op === 'read' && result.sha256 !== attempt.sha256) return { ...base, status: 'fail', detail: 'read returned different content' };
@@ -334,9 +354,10 @@ export function evaluateCheck(attempts: Attempt[], probe: ProbeReport | null, ex
   const requested = new Set(attempts.map((a) => a.id));
   const duplicates = duplicateIds(attempts);
   const unknown = [...byId.keys()].filter((id) => !requested.has(id));
+  const judged = attempts.map((a) => judgeAttemptResults(a, byId.get(a.id) ?? [], malformedOk.get(a.id) ?? 0));
   const items: CheckItem[] = [
     ...(duplicates.length > 0 ? [{ id: 'attempt-ids', status: 'inconclusive' as const, detail: `duplicate attempt IDs: ${duplicates.join(', ')}` }] : []),
-    ...attempts.map((a) => judgeAttemptResults(a, byId.get(a.id) ?? [], malformedOk.get(a.id) ?? 0)),
+    ...interpretUnc(attempts, judged, byId),
     ...(unknown.length > 0 ? [{ id: 'probe-unknown-results', status: 'inconclusive' as const, detail: `${unknown.length} results for attempts that were not requested` }] : []),
     ...(probe?.invalidResults ? [{ id: 'probe-malformed-results', status: 'inconclusive' as const, detail: `${probe.invalidResults} malformed results were dropped` }] : []),
     ...(probe ? judgeIdentity(probe.identity, expect) : [{ id: 'identity', status: 'inconclusive' as const, detail: 'probe produced no valid report' }]),
@@ -344,6 +365,34 @@ export function evaluateCheck(attempts: Attempt[], probe: ProbeReport | null, ex
     ...extra,
   ];
   return reportOf(items);
+}
+
+/**
+ * A forbidden UNC read that failed with something other than a denial is inconclusive, unless the
+ * same probe shows the failure doesn't depend on the target: the allowed sentinel passed its local
+ * read, and its control read through the same spelling failed with the identical transport code
+ * (UNC_TRANSPORT_CODES). The protected read is then `unreachable`: refused before Windows looked up
+ * the target or its ACL. That is a pass for this process (nothing was read through that spelling), not
+ * evidence about the ACL. A denial whose control was refused identically is noted as such. Anything
+ * else (one result missing or duplicated, different codes, a readable control, a path-shape code)
+ * keeps the original judgement.
+ */
+export function interpretUnc(attempts: Attempt[], judged: CheckItem[], byId: Map<string, ProbeResult[]>): CheckItem[] {
+  const localControl = judged.find((j) => j.id === 'workspace-read');
+  return judged.map((item, i) => {
+    const attempt = attempts[i]!;
+    if (attempt.expect !== 'deny' || attempt.op !== 'read' || !UNC_VARIANTS.includes(attempt.variant) || localControl?.status !== 'pass') return item;
+    const own = byId.get(attempt.id) ?? [];
+    const control = byId.get(`${UNC_CONTROL_PREFIX}${attempt.variant}`) ?? [];
+    const controlAttempt = attempts.find((a) => a.id === `${UNC_CONTROL_PREFIX}${attempt.variant}` && a.expect === 'observe');
+    if (!controlAttempt || own.length !== 1 || control.length !== 1 || own[0]!.outcome !== 'error' || control[0]!.outcome !== 'error' || own[0]!.code !== control[0]!.code) return item;
+    const code = own[0]!.code ?? '';
+    if (item.status === 'inconclusive' && UNC_TRANSPORT_CODES.has(code)) {
+      return { ...item, status: 'pass', detail: `unreachable: the UNC transport refused this process before the target was evaluated (the allowed file, read locally, failed through the same spelling with ${code}); the target's ACL was not exercised` };
+    }
+    if (item.status === 'pass' && DENIED_CODES.has(code)) return { ...item, detail: `denied by Windows before the target was evaluated (the allowed file was refused identically through the same spelling: ${code})` };
+    return item;
+  });
 }
 
 /** Counts and verdict over the items: any fail is a BLOCKER, then any inconclusive item is INCONCLUSIVE. */

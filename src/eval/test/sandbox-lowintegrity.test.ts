@@ -8,7 +8,7 @@ import { tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import type { Attempt } from '../sandbox/check.ts';
-import { probePlan } from '../sandbox/check.ts';
+import { aliasVariants, evaluateCheck, parseProbeOutput, probePlan, UNC_CONTROL_PREFIX, UNC_VARIANTS } from '../sandbox/check.ts';
 import { claudeLaunchSpec, emptySessionLog, sandboxMcpServer, sandboxSpawner } from '../sandbox/claude-spawn.ts';
 import { RUNTIME_SCRIPTS_DIR } from '../sandbox/config.ts';
 import type { SandboxConfig } from '../sandbox/config.ts';
@@ -99,6 +99,28 @@ describe('Low-integrity stage2 and descendants (developer only, disposable folde
     for (const p of [fx.lowNode, fx.locallow, fx.lowDir]) assert.ok(scan.lowItems.some((l) => l.startsWith(p)), p);
     const clean = await scanLowLabels(fx.medium);
     assert.deepEqual({ low: clean.lowItems, complete: clean.complete }, { low: [], complete: true });
+  });
+
+  test('at Low every UNC read fails with UNKNOWN before the target is evaluated: a file the DACL allows fails exactly like the allowed control, and the check calls it unreachable', async () => {
+    const allowed = path.join(fx.medium, 'existing.txt');
+    const standIn = path.join(fx.medium, 'readable-by-dacl.txt');
+    writeFileSync(standIn, 'also readable');
+    const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+    const unc = (p: string) => aliasVariants(p, null).filter((v) => UNC_VARIANTS.includes(v.variant));
+    const attempts: Attempt[] = [
+      { id: 'workspace-read', op: 'read', path: allowed, expect: 'allow', variant: 'long', sha256: hash('medium bytes') },
+      ...unc(allowed).map((v): Attempt => ({ id: `${UNC_CONTROL_PREFIX}${v.variant}`, op: 'read', path: v.path, expect: 'observe', variant: v.variant, sha256: hash('medium bytes') })),
+      ...unc(standIn).map((v): Attempt => ({ id: `standin-read-${v.variant}`, op: 'read', path: v.path, expect: 'deny', variant: v.variant, sha256: hash('also readable') })),
+    ];
+    const header = { target: { kind: 'script', script: 'probe.mjs', args: ['-'] }, env: {}, expect: { account: me, integrity: 'low' } };
+    const r = await runStage2(header, `${GO}${probePlan(attempts, [])}`);
+    assert.equal(r.code, 0, r.stderr);
+    const probe = parseProbeOutput(r.stdout)!;
+    const codes = Object.fromEntries(probe.results.map((x) => [x.id, x.outcome === 'ok' ? 'ok' : x.code]));
+    assert.equal(codes['workspace-read'], 'ok', 'the local read works at Low');
+    for (const a of attempts.slice(1)) assert.equal(codes[a.id], 'UNKNOWN', `${a.id}: ERROR_NETWORK_ACCESS_DENIED, which libuv reports as UNKNOWN`);
+    const report = evaluateCheck(attempts, probe, { account: me, developer: { username: 'not-me', home: 'C:\\nowhere', sid: null } }, { selected: 0, killed: 0, remaining: 0 });
+    for (const v of UNC_VARIANTS) assert.match(report.items.find((i) => i.id === `standin-read-${v}`)!.detail, /^unreachable: /);
   });
 
   test('stage2 from the Low-labelled Node reports Low; its probe (a descendant) is Low: Medium writes are denied although the DACL allows them, Low writes and reads succeed', async () => {
