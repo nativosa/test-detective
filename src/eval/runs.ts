@@ -118,6 +118,22 @@ export const RunOutcome = z
       })
       .nullable()
       .describe('describeDifferences() output for this session'),
+    // Absent in runs saved before sandbox sessions, and in every session run as the developer.
+    sandbox: z
+      .strictObject({
+        used: z.literal(true),
+        runtimeManifestSha256: z.string().regex(/^[0-9a-f]{64}$/),
+        account: z.string(),
+        identity: z.strictObject({ username: z.string(), integrity: z.string().nullable() }).nullable(),
+        launched: z.boolean(),
+        exitCode: z.number().int().nullable(),
+        failure: z.string().nullable().describe('A launch, identity or trust failure: infrastructure, never a finding about the investigation'),
+        teardown: z.strictObject({ remaining: z.number().int().min(0), killed: z.number().int().min(0) }).nullable(),
+        teardownProblem: z.string().nullable(),
+        diagnostics: z.array(z.string()),
+      })
+      .optional()
+      .describe('R4b sandbox session: Claude Code ran as the evaluation account at Low integrity'),
   })
   .superRefine((o, ctx) => {
     if (o.evalId !== `${o.scenarioId}-${String(o.attempt).padStart(2, '0')}`) {

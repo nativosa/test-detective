@@ -25,7 +25,7 @@ const me = userInfo().username;
 /** The launcher's real environment (buildLaunch), minus the request: what PowerShell and Add-Type get in production. */
 function minimalEnv(): { command: string; env: Record<string, string> } {
   const host = hostFromEnv(process.env, { username: me, home: homedir(), sid: null });
-  const launch = buildLaunch(DEFAULT_SANDBOX, host, { target: { kind: 'script', script: 'probe.mjs', args: [] }, env: {}, expect: { account: DEFAULT_SANDBOX.account } }, 'C:\\td-eval\\work\\relay-test');
+  const launch = buildLaunch(DEFAULT_SANDBOX, host, { target: { kind: 'script', script: 'probe.mjs', args: [] }, env: {}, expect: { account: DEFAULT_SANDBOX.account, integrity: 'low' } }, 'C:\\td-eval\\work\\relay-test');
   const { TD_LAUNCH_REQUEST: _request, ...env } = launch.env;
   return { command: launch.command, env };
 }
@@ -123,7 +123,7 @@ describe('relay and job object (same-user children only)', { skip: !windows && '
     for (const d of [paths.repoRoot, paths.temp, paths.profile, paths.workspace]) await mkdir(d, { recursive: true });
     const prepared = await prepareCheck(accountCheckSetup(paths, async (p) => p.map(() => null)));
     t.after(() => prepared.cleanup());
-    const header = { target: { kind: 'script', script: 'probe.mjs', args: ['-'] }, env: {}, expect: { account: me } };
+    const header = { target: { kind: 'script', script: 'probe.mjs', args: ['-'] }, env: {}, expect: { account: me, integrity: 'medium' } };
     assert.ok(b64(header).length < 300, 'the header no longer carries the plan');
     const r = relay(path.join(RUNTIME_SCRIPTS_DIR, 'stage2.mjs'), b64(header), probePlan(prepared.attempts, [paths.profile]));
     const { code, stdout, stderr } = await r.done;
@@ -136,7 +136,7 @@ describe('relay and job object (same-user children only)', { skip: !windows && '
   test('the real chain relay -> stage2 -> target: stage2 waits for the confirmation and the target gets the rest of stdin byte for byte', async () => {
     const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64');
     const domain = process.env.USERDOMAIN ?? 'X';
-    const header = { target: { kind: 'script', script: 'teardown.mjs', args: ['--account', me, '--plan', '--from-stdin'] }, env: {}, expect: { account: me } };
+    const header = { target: { kind: 'script', script: 'teardown.mjs', args: ['--account', me, '--plan', '--from-stdin'] }, env: {}, expect: { account: me, integrity: 'medium' } };
     // If a BOM or the confirmation leaked through, the listing would not parse (teardown exits 99) and 101 would be missing.
     const listing = `${JSON.stringify([101, 102].map((pid) => ({ pid, ppid: 7, created: '2026-12-14T20:00:00.0000000Z', name: 'node.exe', owner: `${domain}\\${me}` })))}\r\n`;
     const r = relay(path.join(RUNTIME_SCRIPTS_DIR, 'stage2.mjs'), b64(header), listing);

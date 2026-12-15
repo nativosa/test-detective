@@ -1,19 +1,23 @@
 import { execFile } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
-import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { McpServerStatus, Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { parseCliArgs } from '../agent/args.ts';
+import { authFacts, checkSessionAuth } from '../agent/auth.ts';
+import type { AuthFacts } from '../agent/auth.ts';
+import { buildQueryOptions, MCP_SERVER } from '../agent/config.ts';
 import type { CliArgs } from '../agent/args.ts';
 import type { InvestigationResult } from '../agent/result.ts';
 import { runInvestigation } from '../agent/run.ts';
 import type { QueryFn } from '../agent/run.ts';
 import { SERVER_VERSION } from '../mcp/server.ts';
 import { defaultRepoState } from './generate.ts';
-import { describeDifferences, evalQuery, leakMarkers, sessionOptions } from './isolation.ts';
+import { adaptOptions, describeDifferences, evalQuery, leakMarkers, sessionOptions } from './isolation.ts';
 import type { IsolationContext } from './isolation.ts';
 import { EvalId, listEvaluations, loadRunManifest, OUTCOME_FILE, RESULT_FILE, reportRun, RUN_FILE, RunManifest, RunOutcome, scoreRun, serialize, TRANSCRIPT_FILE } from './runs.ts';
 import { ScenarioId, SCENARIOS_DIR, scenarioDir, TRUTH_FILE } from './scenarios.ts';
@@ -22,6 +26,15 @@ import { loadSnapshot, MANIFEST_FILE, sha256, SNAPSHOTS_DIR } from './snapshots.
 import { loadGroundTruth } from './truth.ts';
 import { checkIntegrity, CONFIG_FILES, createWorkspace, defaultProtectedRoots, removeWorkspace, withShortNameAliases, WorkspaceRemovalError } from './workspace.ts';
 import type { RemovalOptions, ShortPathLookup, Workspace } from './workspace.ts';
+import { emptySessionLog, sandboxMcpServer, sandboxSpawner } from './sandbox/claude-spawn.ts';
+import { DEFAULT_SANDBOX, readyFile, REPO_ROOT as SANDBOX_REPO_ROOT, workDir } from './sandbox/config.ts';
+import type { SandboxConfig } from './sandbox/config.ts';
+import { hostFromEnv } from './sandbox/launcher.ts';
+import type { LaunchHost } from './sandbox/launcher.ts';
+import { writePrivateJson } from './sandbox/private-state.ts';
+import { developerSid } from './sandbox/run-check.ts';
+import { grantWorkspace, prepareSandboxSession, sandboxOutcome, teardownAfter } from './sandbox/session.ts';
+import type { SandboxOutcome, SandboxReady, SessionSeams } from './sandbox/session.ts';
 
 // Live evaluation adapter: ONE scenario per invocation, one session, no retries.
 //
@@ -51,7 +64,9 @@ No retries; there is no --all.
   --model <id>            Model ID or alias (default: your account's default)
   --auth <mode>           subscription (default) or api, with the same checks as npm run investigate
   --run <dir>             Add this attempt to an existing live run directory (default: a new run
-                          under evals/runs/)`;
+                          under evals/runs/)
+  --sandbox               Run Claude Code as the evaluation account at Low integrity (R4b). Refused
+                          until check --account and check --claude-init passed for the staged runtime`;
 
 export class LiveRefusal extends Error {
   constructor(message: string) {
@@ -60,7 +75,8 @@ export class LiveRefusal extends Error {
   }
 }
 
-export type LiveRequest = { scenarioId: string; args: CliArgs; runDir: string | null };
+/** `sandbox`: run the session as the evaluation account (R4b). Absent or false: as the developer, as before. */
+export type LiveRequest = { scenarioId: string; args: CliArgs; runDir: string | null; sandbox?: boolean };
 
 /** Validates `eval live` arguments. Limits and auth modes come from the production CLI parser. */
 export function parseLiveArgs(argv: string[]): { kind: 'run'; request: LiveRequest } | { kind: 'help' } | { kind: 'error'; message: string } {
@@ -80,6 +96,7 @@ export function parseLiveArgs(argv: string[]): { kind: 'run'; request: LiveReque
         model: { type: 'string' },
         auth: { type: 'string' },
         run: { type: 'string' },
+        sandbox: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
@@ -106,7 +123,7 @@ export function parseLiveArgs(argv: string[]): { kind: 'run'; request: LiveReque
   } catch (error) {
     return { kind: 'error', message: (error as Error).message };
   }
-  return { kind: 'run', request: { scenarioId, args: parsed.args, runDir: (values.run as string | undefined) ?? null } };
+  return { kind: 'run', request: { scenarioId, args: parsed.args, runDir: (values.run as string | undefined) ?? null, ...(values.sandbox ? { sandbox: true } : {}) } };
 }
 
 /** Refuses a session without an explicit budget within the evaluation ceiling, or with a test filter. */
@@ -140,6 +157,8 @@ export type LiveDeps = {
   removal?: RemovalOptions;
   /** Short (8.3) path lookup for the protected roots. Default: windowsShortPaths. */
   shortPaths?: ShortPathLookup;
+  /** Sandbox sessions only: the sandbox, the host facts and the test seams. Defaults: DEFAULT_SANDBOX, this host. */
+  sandbox?: { config?: SandboxConfig; host?: LaunchHost; seams?: SessionSeams };
 };
 
 export type LiveResult = {
@@ -190,8 +209,18 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
   let result: InvestigationResult | null = null;
   let transcriptMessages = 0;
   let phase: 'setup' | 'session' | 'after' = 'setup';
+  // Sandbox sessions (R4b): the gate, the lock, the session log and the teardown result.
+  const sandboxConfig = deps.sandbox?.config ?? DEFAULT_SANDBOX;
+  const sandboxSeams = deps.sandbox?.seams ?? {};
+  let sandbox: { host: LaunchHost; release: () => Promise<void>; runtimeManifestSha256: string; log: ReturnType<typeof emptySessionLog>; teardown: Awaited<ReturnType<typeof teardownAfter>> | null } | null = null;
 
   try {
+    if (request.sandbox) {
+      // Before anything else: a matching staged runtime, the readiness record (the gate), no leftovers, the lock.
+      const host = deps.sandbox?.host ?? hostFromEnv(process.env, { username: userInfo().username, home: homedir(), sid: await developerSid() });
+      const prepared = await prepareSandboxSession(sandboxConfig, host, sandboxSeams);
+      sandbox = { host, release: prepared.release, runtimeManifestSha256: prepared.runtimeManifestSha256, log: emptySessionLog(), teardown: null };
+    }
     // Preflight: everything the score depends on is fixed before the session starts.
     const truthText = await readFile(path.join(scenarioDir(scenarioId, scenariosRoot), TRUTH_FILE), 'utf8');
     await loadGroundTruth(scenarioId, scenariosRoot);
@@ -208,9 +237,18 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
     const markers = await leakMarkers(scenariosRoot);
     // Every 8.3 spelling of the protected roots gets its own deny rule and audit root; a failed lookup is a setup failure.
     const protectedRoots = await withShortNameAliases(defaultProtectedRoots(deps.repoRoot), deps.shortPaths ?? windowsShortPaths);
-    workspace = await createWorkspace(snapshot, { repoRoot: deps.repoRoot, parent: deps.workParent, protectedRoots }, markers);
+    const parent = sandbox ? (sandboxSeams.workRoot ?? workDir(sandboxConfig)) : deps.workParent;
+    workspace = await createWorkspace(snapshot, { repoRoot: deps.repoRoot, parent, protectedRoots }, markers);
     outcome.workspace = { root: workspace.root, protectedRoots: workspace.protectedRoots, auditBefore: { ok: true, problems: [] }, integrityAfter: null };
     const context: IsolationContext = { repoRoot: deps.repoRoot, workspace };
+    if (sandbox) {
+      // The group may read (never write) this one workspace; the ACE goes with the folder.
+      await (sandboxSeams.grant ?? ((c: string) => grantWorkspace(c, sandboxConfig, sandbox!.host)))(workspace.container);
+      context.sandbox = {
+        mcpServer: sandboxMcpServer(sandboxConfig, workspace.root),
+        spawn: sandboxSpawner({ config: sandboxConfig, host: sandbox.host, workspaceRoot: workspace.root, log: sandbox.log, spawn: sandboxSeams.spawn }),
+      };
+    }
     outcome.configDifferences = describeDifferences(args, context, env);
     outcome.preflight.session = sanitizeOptions(sessionOptions(args, context, env).evaluation);
     const before = await repoState();
@@ -232,6 +270,8 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
     }
 
     phase = 'after';
+    // Every process of the account ends before the workspace is checked and removed.
+    if (sandbox?.log.launched) sandbox.teardown = await teardownAfter(sandboxConfig, sandbox.host, workspace.root, sandboxSeams);
     outcome.workspace.integrityAfter = await checkIntegrity(workspace);
     outcome.repo.unchanged = (await repoState()) === before;
   } catch (error) {
@@ -240,6 +280,12 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
         ? { status: 'setup_failed', detail: message(error) }
         : { status: 'harness_error', detail: `${outcome.harness.status === 'session_finished' ? 'after the session' : 'during the session'}: ${message(error)}` };
   } finally {
+    if (sandbox) {
+      if (workspace && !sandbox.teardown && sandbox.log.launched) sandbox.teardown = await teardownAfter(sandboxConfig, sandbox.host, workspace.root, sandboxSeams);
+      outcome.sandbox = sandboxOutcome(sandboxConfig, sandbox.runtimeManifestSha256, sandbox.log, sandbox.teardown);
+      // A refused launch or an untrusted process is infrastructure, never a finding about the investigation.
+      if (sandbox.log.failure) outcome.harness = { status: 'harness_error', detail: `sandbox: ${sandbox.log.failure}` };
+    }
     if (workspace) {
       // close() does not wait for the CLI and its MCP server to exit; removeWorkspace allows them
       // a bounded grace period and records every retried attempt (see REMOVAL_DEADLINE_MS).
@@ -249,6 +295,7 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
         outcome.cleanup = { removed: false, error: message(error), ...(error instanceof WorkspaceRemovalError ? error.removal : {}) };
       }
     }
+    if (sandbox) await sandbox.release();
     outcome.finishedAt = now().toISOString();
     await writeFile(path.join(evalDir, OUTCOME_FILE), serialize(RunOutcome.parse(outcome)));
     if (result) await writeFile(path.join(evalDir, RESULT_FILE), serialize(result));
@@ -343,6 +390,110 @@ const SHORT_PATH_SCRIPT = [
   `$out = @(foreach ($p in (ConvertFrom-Json $env:${SHORT_PATHS_ENV})) { if ($fso.FolderExists($p)) { $fso.GetFolder($p).ShortPath } elseif ($fso.FileExists($p)) { $fso.GetFile($p).ShortPath } else { '' } })`,
   'ConvertTo-Json -Compress -InputObject $out',
 ].join('\n');
+
+// ---------------------------------------------------------------------------
+// check --claude-init: start Claude Code in the sandbox, read its initialization (account, auth
+// source) and MCP server status, and close it, without ever sending a prompt (no model request).
+
+export type InitQuery = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
+  initializationResult(): Promise<{ account?: Parameters<typeof authFacts>[0]; claude_code_version?: string }>;
+  mcpServerStatus(): Promise<McpServerStatus[]>;
+  close(): void;
+};
+
+export type ClaudeInitReport = {
+  ok: boolean;
+  problems: string[];
+  auth: AuthFacts | null;
+  claudeVersion: string | null;
+  mcpServer: string | null;
+  sandbox: SandboxOutcome;
+};
+
+/**
+ * The no-inference initialization test. Never sends a prompt: the prompt stream stays open and empty
+ * until close(). On success it records the readiness for the staged runtime, which opens the gate
+ * for `eval live --sandbox`. Needs the account's separate Claude login (subscription mode).
+ */
+export async function claudeInitCheck(
+  config: SandboxConfig,
+  host: LaunchHost,
+  query: InitQuery,
+  seams: SessionSeams & { timeoutMs?: number; writeReady?: (ready: SandboxReady) => Promise<void>; env?: Record<string, string | undefined> } = {},
+): Promise<ClaudeInitReport> {
+  // The readiness record is what this check produces, so it is not required here.
+  const { release, runtimeManifestSha256 } = await prepareSandboxSession(config, host, seams, false);
+  const log = emptySessionLog();
+  const problems: string[] = [];
+  let auth: AuthFacts | null = null;
+  let claudeVersion: string | null = null;
+  let mcpServer: string | null = null;
+  let teardown: Awaited<ReturnType<typeof teardownAfter>> | null = null;
+  try {
+    const container = await mkdtemp(path.join(seams.workRoot ?? workDir(config), 'init-'));
+    try {
+      const root = path.join(container, 'project');
+      await mkdir(root);
+      // The approved config files only (Skill and project settings), as in an evaluation workspace.
+      for (const rel of CONFIG_FILES) await cp(path.join(SANDBOX_REPO_ROOT, ...rel.split('/')), path.join(root, ...rel.split('/')), { errorOnExist: true, force: false });
+      await (seams.grant ?? ((c: string) => grantWorkspace(c, config, host)))(container);
+      const workspace: Workspace = { container, root, scenarioId: 'init', reportFingerprint: '', files: [], configFiles: [], protectedRoots: defaultProtectedRoots(SANDBOX_REPO_ROOT) };
+      const parsed = parseCliArgs([]);
+      if (parsed.kind !== 'run') throw new Error('default CLI arguments did not parse');
+      const controller = new AbortController();
+      const spawn = sandboxSpawner({ config, host, workspaceRoot: root, log, spawn: seams.spawn });
+      const options = adaptOptions(buildQueryOptions(parsed.args, root, controller, seams.env ?? process.env), { repoRoot: SANDBOX_REPO_ROOT, workspace, sandbox: { mcpServer: sandboxMcpServer(config, root), spawn } });
+      let endPrompt!: () => void;
+      const held = new Promise<void>((resolve) => (endPrompt = resolve));
+      // The prompt stream: empty, held open until close(), so no user message is ever sent.
+      async function* never(): AsyncGenerator<SDKUserMessage> {
+        await held;
+      }
+      const handle = query({ prompt: never(), options });
+      const timeoutMs = seams.timeoutMs ?? 120_000;
+      const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no initialization within ${timeoutMs / 1000}s`)), timeoutMs).unref());
+      try {
+        const init = await Promise.race([handle.initializationResult(), timeout]);
+        auth = authFacts(init.account);
+        claudeVersion = init.claude_code_version ?? null;
+        const verdict = checkSessionAuth(auth, 'subscription');
+        if (!verdict.ok) problems.push(verdict.reason);
+        const status = (await Promise.race([handle.mcpServerStatus(), timeout])).find((s) => s.name === MCP_SERVER);
+        mcpServer = status?.status ?? 'absent';
+        if (mcpServer !== 'connected') problems.push(`the ${MCP_SERVER} MCP server is ${mcpServer}`);
+      } catch (error) {
+        problems.push(`initialization failed: ${message(error)}`);
+      } finally {
+        endPrompt();
+        handle.close();
+        controller.abort();
+      }
+      if (log.failure) problems.push(`sandbox: ${log.failure}`);
+      if (log.launched && log.identity?.integrity !== 'low') problems.push(`Claude Code ran at ${log.identity?.integrity ?? 'an unverified'} integrity`);
+      teardown = await teardownAfter(config, host, root, seams);
+      if (teardown.problem) problems.push(teardown.problem);
+      else if (teardown.report && teardown.report.remaining > 0) problems.push(`${teardown.report.remaining} processes of the account remained after teardown`);
+    } finally {
+      await rm(container, { recursive: true, force: true });
+    }
+  } finally {
+    await release();
+  }
+  const sandbox = sandboxOutcome(config, runtimeManifestSha256, log, teardown);
+  const ok = problems.length === 0 && log.launched;
+  if (!log.launched) problems.push('Claude Code was never started in the sandbox');
+  if (ok && auth) {
+    const ready: SandboxReady = { schema: 1, checkedAt: new Date().toISOString(), runtimeManifestSha256, claudeVersion, account: config.account, integrity: 'low', auth, mcpServer: 'connected' };
+    await (seams.writeReady ?? ((r: SandboxReady) => writePrivateJson(host.localAppData, readyFile(host.localAppData), r)))(ready);
+  }
+  return { ok, problems, auth, claudeVersion, mcpServer, sandbox };
+}
+
+/** `check --claude-init` with the real SDK (live.ts is the one eval module that loads it). */
+export async function sandboxInitCheck(config: SandboxConfig = DEFAULT_SANDBOX): Promise<ClaudeInitReport> {
+  const host = hostFromEnv(process.env, { username: userInfo().username, home: homedir(), sid: await developerSid() });
+  return claudeInitCheck(config, host, sdkQuery as unknown as InitQuery);
+}
 
 async function installedSdkVersion(repoRoot: string): Promise<string | null> {
   try {

@@ -10,7 +10,8 @@ import type { SandboxConfig } from './config.ts';
 // (CreateProcessWithLogonW) inside a kill-on-close job object. The password never passes through
 // here: launch-as.ps1 loads the DPAPI-protected credential itself. stage2 reports its identity on
 // stderr before starting anything, and the launch is rejected (and killed) unless that identity is
-// the evaluation account and not the developer. Not wired into the live evaluation yet.
+// the evaluation account, not the developer, at the integrity the target requires. The account check
+// (run-check.ts) and sandbox sessions (claude-spawn.ts) launch through it.
 
 export const IDENTITY_PREFIX = 'TD-SANDBOX-IDENTITY ';
 export const RUNTIME_SCRIPTS = ['probe.mjs', 'teardown.mjs'] as const;
@@ -27,8 +28,17 @@ export type LaunchHost = {
   developer: { username: string; home: string; sid: string | null };
 };
 
-export type Stage2Target = { kind: 'claude'; args: string[] } | { kind: 'script'; script: (typeof RUNTIME_SCRIPTS)[number]; args: string[] };
-export type Stage2Header = { target: Stage2Target; env: Record<string, string>; expect: { account: string } };
+/** A Claude target takes no arguments here: they arrive over stdin as a sealed launch spec (claude-spawn.ts). */
+export type Stage2Target = { kind: 'claude'; args: [] } | { kind: 'script'; script: (typeof RUNTIME_SCRIPTS)[number]; args: string[] };
+/**
+ * `expect.integrity`: the token integrity stage2 must report. The probe and Claude Code run at Low
+ * (stage2 starts from the runtime's Low-labelled node.exe); only teardown runs at Medium, because at
+ * Low Windows hides other processes' owners from it and it could not count leftovers.
+ */
+export type Stage2Header = { target: Stage2Target; env: Record<string, string>; expect: { account: string; integrity: 'low' | 'medium' } };
+
+/** The integrity a target must run at: Medium for teardown only. */
+export const requiredIntegrity = (target: Stage2Target): 'low' | 'medium' => (target.kind === 'script' && target.script === 'teardown.mjs' ? 'medium' : 'low');
 
 export type LaunchRequest = { account: string; node: string; credentialFile: string; runtime: string; cwd: string; header: string };
 export type LaunchCommand = { command: string; args: string[]; env: Record<string, string>; request: LaunchRequest };
@@ -51,7 +61,9 @@ const isInsideWin = (parent: string, child: string) => {
 export function encodeHeader(header: Stage2Header): string {
   const { target } = header;
   if (target.kind !== 'claude' && !(target.kind === 'script' && (RUNTIME_SCRIPTS as readonly string[]).includes(target.script))) throw new Error('Unknown stage2 target.');
+  if (target.kind === 'claude' && target.args.length > 0) throw new Error('Claude arguments go over stdin (the launch spec), never on the command line.');
   if (!target.args.every((a) => typeof a === 'string' && !a.includes('\0'))) throw new Error('Target arguments must be strings without NUL.');
+  if (header.expect.integrity !== requiredIntegrity(target)) throw new Error(`The ${target.kind === 'script' ? target.script : 'claude'} target runs at ${requiredIntegrity(target)} integrity, not ${header.expect.integrity}.`);
   for (const [name, value] of Object.entries(header.env)) {
     if (!ENV_ALLOWED.test(name) || ENV_REFUSED.test(name)) throw new Error(`Environment variable ${name} may not be passed to the evaluation account.`);
     if (value.includes('\0')) throw new Error(`Environment variable ${name} contains NUL.`);
@@ -86,7 +98,8 @@ export function buildLaunch(config: SandboxConfig, host: LaunchHost, header: Sta
   if (!path.win32.isAbsolute(cwd) || !isInsideWin(config.root, cwd)) throw new Error(`The working directory must be inside ${config.root}.`);
   const request: LaunchRequest = {
     account: config.account,
-    node: path.win32.join(host.programFiles, 'nodejs', 'node.exe'),
+    // Low: the runtime's Low-labelled copy (its descendants inherit Low); Medium: the host's own installation.
+    node: header.expect.integrity === 'low' ? path.win32.join(runtimeDir(config), 'bin', 'node.exe') : path.win32.join(host.programFiles, 'nodejs', 'node.exe'),
     credentialFile: credentialFile(host.localAppData),
     runtime: runtimeDir(config),
     cwd: path.win32.resolve(cwd),
@@ -115,22 +128,33 @@ export function buildLaunch(config: SandboxConfig, host: LaunchHost, header: Sta
   };
 }
 
-export type SandboxIdentity = { username: string; domain: string | null; home: string; sid: string | null };
+/** `integrity`: the level of stage2's token, from whoami (its child inherits it exactly); null when unknown. */
+export type SandboxIdentity = { username: string; domain: string | null; home: string; sid: string | null; integrity: string | null };
 
 export function parseIdentityLine(line: string): SandboxIdentity | null {
   if (!line.startsWith(IDENTITY_PREFIX)) return null;
   try {
     const value = JSON.parse(line.slice(IDENTITY_PREFIX.length)) as Partial<SandboxIdentity>;
     if (typeof value.username !== 'string' || typeof value.home !== 'string') return null;
-    return { username: value.username, domain: typeof value.domain === 'string' ? value.domain : null, home: value.home, sid: typeof value.sid === 'string' ? value.sid : null };
+    return {
+      username: value.username,
+      domain: typeof value.domain === 'string' ? value.domain : null,
+      home: value.home,
+      sid: typeof value.sid === 'string' ? value.sid : null,
+      integrity: typeof value.integrity === 'string' ? value.integrity : null,
+    };
   } catch {
     return null;
   }
 }
 
-/** Problems with a reported identity; empty means it is the evaluation account and nothing of the developer's. */
-export function identityProblems(identity: SandboxIdentity, config: SandboxConfig, host: LaunchHost): string[] {
+/**
+ * Problems with a reported identity; empty means it is the evaluation account, nothing of the
+ * developer's, and (when `integrity` is given) at exactly that token integrity level.
+ */
+export function identityProblems(identity: SandboxIdentity, config: SandboxConfig, host: LaunchHost, integrity?: 'low' | 'medium'): string[] {
   const problems: string[] = [];
+  if (integrity !== undefined && identity.integrity !== integrity) problems.push(`runs at ${identity.integrity ?? 'an unknown'} integrity, expected ${integrity}`);
   const same = (a: string | null, b: string | null) => a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
   if (!same(identity.username, config.account)) problems.push(`runs as ${identity.username}, expected ${config.account}`);
   if (same(identity.username, host.developer.username)) problems.push('runs as the developer');
@@ -301,14 +325,14 @@ export function launchRestricted(
         const reported = parseIdentityLine(line);
         if (settled) {
           // After the handshake: a second identity must say the same, or the process is not trusted.
-          if (!reported || !accepted || reported.username !== accepted.username || reported.sid !== accepted.sid || identityProblems(reported, config, host).length > 0) {
+          if (!reported || !accepted || reported.username !== accepted.username || reported.sid !== accepted.sid || reported.integrity !== accepted.integrity || identityProblems(reported, config, host, header.expect.integrity).length > 0) {
             late.push(reported ? `a second, different identity was reported (${reported.username})` : 'a malformed second identity line was reported');
             child.kill();
           }
           return;
         }
         if (!reported) return fail('malformed identity handshake');
-        const problems = identityProblems(reported, config, host);
+        const problems = identityProblems(reported, config, host, header.expect.integrity);
         if (problems.length > 0) return fail(problems.join('; '), true);
         settled = true;
         accepted = reported;

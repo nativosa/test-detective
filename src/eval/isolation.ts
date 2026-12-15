@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import path from 'node:path';
-import type { Options, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { McpStdioServerConfig, Options, SDKMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { CliArgs } from '../agent/args.ts';
 import { buildQueryOptions, MCP_DETAILS, MCP_LIST, MCP_SERVER, MCP_TRACE, BUILTIN_TOOLS, TRACE_SUMMARY_FLAG } from '../agent/config.ts';
 import type { QueryFn } from '../agent/run.ts';
@@ -22,6 +22,12 @@ const REPO_ROOT_ENV = 'TEST_DETECTIVE_REPO_ROOT';
 export type IsolationContext = {
   repoRoot: string;
   workspace: Workspace;
+  /**
+   * A sandbox session (R4b, `eval live --sandbox`): Claude Code runs as the evaluation account at Low
+   * integrity through `spawn` (sandbox/claude-spawn.ts), and the MCP server is the runtime's copy
+   * (`mcpServer`). Absent: the session runs as the developer, as before.
+   */
+  sandbox?: { mcpServer: McpStdioServerConfig; spawn: (options: SpawnOptions) => SpawnedProcess };
 };
 
 /** Distinctive strings from eval-only files. Any of them in a workspace or transcript is a leak. */
@@ -84,6 +90,9 @@ export function evalDenyRules(protectedRoots: string[]): string[] {
  * Changes exactly two things and refuses anything that doesn't look like production output:
  * - the MCP server runs the repo's unchanged src/mcp/main.ts, with TEST_DETECTIVE_REPO_ROOT = workspace;
  * - settings.permissions.deny gains Read rules for the protected roots.
+ * In a sandbox session the MCP server is instead the runtime's byte-identical copy run by the
+ * runtime's Node (the evaluation account can't read the repo), and the SDK starts Claude Code
+ * through the sandbox spawner; describeDifferences records both.
  */
 export function adaptOptions(options: Options, context: IsolationContext): Options {
   const { workspace, repoRoot } = context;
@@ -104,9 +113,10 @@ export function adaptOptions(options: Options, context: IsolationContext): Optio
   return {
     ...options,
     mcpServers: {
-      [MCP_SERVER]: { type: 'stdio', command: server.command, args: [path.join(repoRoot, ...MCP_ENTRY), TRACE_SUMMARY_FLAG], env: { [REPO_ROOT_ENV]: workspace.root } },
+      [MCP_SERVER]: context.sandbox?.mcpServer ?? { type: 'stdio', command: server.command, args: [path.join(repoRoot, ...MCP_ENTRY), TRACE_SUMMARY_FLAG], env: { [REPO_ROOT_ENV]: workspace.root } },
     },
     settings: { ...settings, permissions: { ...settings.permissions, deny: [...deny, ...evalDenyRules(workspace.protectedRoots)] } },
+    ...(context.sandbox ? { spawnClaudeCodeProcess: context.sandbox.spawn } : {}),
   };
 }
 
@@ -183,9 +193,17 @@ export function describeDifferences(args: CliArgs, context: IsolationContext, en
       { id: 'claude-md', baseline: 'repo CLAUDE.md loaded as project instructions', evaluation: 'no CLAUDE.md in the workspace or its ancestors (audited)' },
       ...workspace.configFiles.map((f) => ({ id: f.path, baseline: 'repo file', evaluation: `byte copy, sha256 ${f.sha256}` })),
       { id: 'report', baseline: 'repo artifacts/results.json (whatever the last npm test wrote)', evaluation: `snapshot report, fingerprint ${workspace.reportFingerprint}` },
-      { id: 'mcp-server', baseline: 'repo src/mcp/main.ts, repo root from its file location', evaluation: `same file, repo root from ${REPO_ROOT_ENV}` },
+      context.sandbox
+        ? { id: 'mcp-server', baseline: 'repo src/mcp/main.ts, repo root from its file location', evaluation: `the runtime's byte-identical copy (${context.sandbox.mcpServer.args?.[0] ?? '?'}) run by the runtime's Low-labelled Node, repo root from ${REPO_ROOT_ENV}` }
+        : { id: 'mcp-server', baseline: 'repo src/mcp/main.ts, repo root from its file location', evaluation: `same file, repo root from ${REPO_ROOT_ENV}` },
       { id: 'git', baseline: 'cwd is a git work tree (git commands denied)', evaluation: 'cwd is not a git work tree (git commands still denied)' },
       { id: 'working-tree-check', baseline: 'main.ts compares git status before/after', evaluation: 'workspace integrity check (hash, size, mtime) before/after' },
+      ...(context.sandbox
+        ? [
+            { id: 'sandbox-process', baseline: 'Claude Code from node_modules as the developer, at Medium integrity', evaluation: "the runtime's claude.exe as the evaluation account at Low integrity, in a kill-on-close job, through the restricted launcher (arguments over stdin)" },
+            { id: 'sandbox-state', baseline: "the developer's ~/.claude and TEMP", evaluation: "the account's own Low folders: Claude's config keeps only the login between sessions, TEMP is fresh per session" },
+          ]
+        : []),
     ],
   };
 }

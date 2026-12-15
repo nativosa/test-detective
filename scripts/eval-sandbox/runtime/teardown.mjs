@@ -79,6 +79,15 @@ export function selectTargets(rows, user, owned) {
   return rows.filter((r) => r.pid > 0 && r.owner.toLowerCase() === want && !owned.has(r.pid)).map((r) => r.pid);
 }
 
+/**
+ * Whether the listing can see owners at all: its row for this very process must name this account.
+ * At Low integrity Windows returns a filtered listing without owners (R4b), where selectTargets would
+ * find nothing and a leftover-free count would be a lie; such a listing proves nothing.
+ */
+export function ownersVisible(rows, self, user) {
+  return rows.some((r) => r.pid === self && r.owner.toLowerCase() === user.toLowerCase());
+}
+
 /** One listing taken by one helper; its PID is known exactly because this process started it. */
 export function listProcesses() {
   const r = spawnSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', LIST_SCRIPT], { encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
@@ -99,8 +108,10 @@ function main() {
   if (own.toLowerCase() !== account.toLowerCase()) out({ refused: 'identity' }, 97);
   const user = `${process.env.USERDOMAIN ?? os.hostname()}\\${own}`;
   const ids = { self: process.pid, parent: process.ppid };
-  const first = argv.includes('--from-stdin') ? { rows: parseListing(readFileSync(0, 'utf8')), helper: null } : listProcesses();
+  const fromStdin = argv.includes('--from-stdin');
+  const first = fromStdin ? { rows: parseListing(readFileSync(0, 'utf8')), helper: null } : listProcesses();
   if (!first.rows) out({ user, unverified: 'the process listing failed or is malformed; ownership cannot be established' }, 99);
+  if (!fromStdin && !ownersVisible(first.rows, process.pid, user)) out({ user, unverified: 'the process listing shows no owner for this process (Low integrity?); ownership cannot be established' }, 99);
   const targets = selectTargets(first.rows, user, selfOwned(first.rows, { ...ids, helper: first.helper }));
   if (argv.includes('--plan')) out({ user, plan: targets }, 0);
   // Ending processes is only for a child of stage2.mjs, which sets this marker.
@@ -119,7 +130,7 @@ function main() {
     }
   }
   const second = listProcesses();
-  if (!second.rows) out({ user, selected: targets.length, killed, unverified: 'the second process listing failed or is malformed; leftovers cannot be counted' }, 99);
+  if (!second.rows || !ownersVisible(second.rows, process.pid, user)) out({ user, selected: targets.length, killed, unverified: 'the second process listing failed, is malformed or shows no owners; leftovers cannot be counted' }, 99);
   const remaining = selectTargets(second.rows, user, selfOwned(second.rows, { ...ids, helper: second.helper })).length;
   out({ user, selected: targets.length, killed, remaining }, remaining === 0 ? 0 : 1);
 }

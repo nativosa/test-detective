@@ -4,15 +4,27 @@ import path from 'node:path';
 import { CONFIG_FILES } from '../workspace.ts';
 import { runtimeDir } from './config.ts';
 import type { SandboxConfig } from './config.ts';
+import { integrityLabel, setLowLabel } from './integrity.ts';
 
 // R4b Step 1D: the runtime copy the evaluation account may read (staged into <sandbox>\runtime by a
 // later step). It holds only what the untrusted side runs: the Claude Code binary, the read-only
-// MCP server with its dependency closure, the sandbox scripts and the approved workspace
-// configuration (Skill and project settings). Everything comes from an explicit allowlist, every
-// path is checked against a deny list, every file is scanned for canaries, and the result is a
-// SHA-256 manifest that staging and verification compare byte for byte.
+// MCP server with its dependency closure, the sandbox scripts, the approved workspace
+// configuration (Skill and project settings) and a pinned copy of the host's Node executable.
+// Everything comes from an explicit allowlist, every path is checked against a deny list, every
+// file is scanned for canaries, and the result is a SHA-256 manifest that staging and verification
+// compare byte for byte.
 
 export const RUNTIME_MANIFEST = 'runtime-manifest.json';
+/**
+ * The Node executable the evaluation account's probe and Claude Code start from: a copy of the
+ * host's (pinned by its hash in the manifest), labelled Low when staged. A process started from a
+ * Low-labelled executable gets a Low-integrity token, and so do its descendants (R4b Low-integrity
+ * lab), so Windows refuses their writes to every Medium object. The host's own node.exe is never
+ * labelled.
+ */
+export const RUNTIME_NODE = 'bin/node.exe';
+/** The host's Node installation that launch-as.ps1 also uses for Medium launches (teardown). */
+export const hostNode = (programFiles = process.env.ProgramFiles ?? 'C:\\Program Files'): string => path.win32.join(programFiles, 'nodejs', 'node.exe');
 /** The MCP server's runtime dependencies (package.json "dependencies" minus the SDK, which the host keeps). */
 export const MCP_DEPENDENCIES = ['@modelcontextprotocol/server', 'yauzl', 'zod'] as const;
 export const CLAUDE_PACKAGE = '@anthropic-ai/claude-agent-sdk-win32-x64';
@@ -45,7 +57,7 @@ export function forbiddenReason(repoPath: string): string | null {
   return null;
 }
 
-export type RuntimeSource = { runtimePath: string; repoPath: string } | { runtimePath: string; generated: string };
+export type RuntimeSource = { runtimePath: string; repoPath: string } | { runtimePath: string; generated: string } | { runtimePath: string; hostPath: string };
 export type RuntimeFile = { path: string; source: string; size: number; sha256: string };
 export type RuntimeManifest = { schema: 1; claudeVersion: string; packageLockSha256: string; files: RuntimeFile[] };
 
@@ -123,6 +135,10 @@ export async function runtimeSources(repoRoot: string): Promise<RuntimeSource[]>
   for (const f of ['claude.exe', 'package.json', 'LICENSE.md', 'README.md']) add(`${claudeKey}/${f}`, `claude/${f}`);
   for (const f of ['stage2.mjs', 'probe.mjs', 'teardown.mjs']) add(`scripts/eval-sandbox/runtime/${f}`, `bin/${f}`);
   for (const f of CONFIG_FILES) add(f, `config/${f}`);
+  const node = hostNode();
+  const nodeInfo = await lstat(node);
+  if (nodeInfo.isSymbolicLink() || !nodeInfo.isFile()) throw new Error(`${node} is not a regular file.`);
+  sources.push({ runtimePath: RUNTIME_NODE, hostPath: node });
 
   for (const s of sources) {
     if (!('repoPath' in s)) continue;
@@ -141,8 +157,10 @@ export async function runtimeSources(repoRoot: string): Promise<RuntimeSource[]>
 
 const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
 
+const sourceLabel = (source: RuntimeSource): string => ('generated' in source ? 'generated' : 'hostPath' in source ? 'host:nodejs/node.exe' : source.repoPath);
+
 async function contents(repoRoot: string, source: RuntimeSource): Promise<Buffer> {
-  const data = 'generated' in source ? Buffer.from(source.generated, 'utf8') : await readFile(path.join(repoRoot, source.repoPath));
+  const data = 'generated' in source ? Buffer.from(source.generated, 'utf8') : 'hostPath' in source ? await readFile(source.hostPath) : await readFile(path.join(repoRoot, source.repoPath));
   if (data.includes(CANARY_PREFIX)) throw new Error(`${source.runtimePath} contains a scenario canary; refusing.`);
   return data;
 }
@@ -153,7 +171,7 @@ export async function buildRuntimeManifest(repoRoot: string): Promise<RuntimeMan
   const files: RuntimeFile[] = [];
   for (const source of sources) {
     const data = await contents(repoRoot, source);
-    files.push({ path: source.runtimePath, source: 'generated' in source ? 'generated' : source.repoPath, size: data.length, sha256: sha256(data) });
+    files.push({ path: source.runtimePath, source: sourceLabel(source), size: data.length, sha256: sha256(data) });
   }
   const claude = JSON.parse(await readFile(path.join(repoRoot, 'node_modules', ...CLAUDE_PACKAGE.split('/'), 'package.json'), 'utf8')) as { version: string };
   return { schema: 1, claudeVersion: claude.version, packageLockSha256: sha256(await readFile(path.join(repoRoot, 'package-lock.json'))), files: files.sort((a, b) => a.path.localeCompare(b.path)) };
@@ -206,8 +224,11 @@ export async function stageRuntime(repoRoot: string, manifest: RuntimeManifest, 
     const target = path.join(dest, ...file.path.split('/'));
     await mkdir(path.dirname(target), { recursive: true });
     if ('generated' in source) await writeFile(target, source.generated, { flag: 'wx' });
+    else if ('hostPath' in source) await copyFile(source.hostPath, target);
     else await copyFile(path.join(repoRoot, source.repoPath), target);
   }
+  // Only the copy is labelled; the host's node.exe keeps its (implicit Medium) label.
+  await setLowLabel(path.join(dest, ...RUNTIME_NODE.split('/')));
   await writeFile(path.join(dest, RUNTIME_MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
   const problems = await verifyRuntime(dest, manifest);
   if (problems.length > 0) throw new Error(`Staged runtime does not match its manifest: ${problems.join('; ')}`);
@@ -273,6 +294,11 @@ export async function verifyRuntime(dest: string, manifest: RuntimeManifest): Pr
       continue;
     }
     if (sha256(await readFile(path.join(dest, ...file.path.split('/')))) !== file.sha256) problems.push(`changed ${file.path}`);
+  }
+  // The Low-integrity sandbox depends on this label: without it the probe and Claude Code would run at Medium.
+  if (present.includes(RUNTIME_NODE)) {
+    const label = await integrityLabel(path.join(dest, ...RUNTIME_NODE.split('/'))).catch(() => 'unreadable');
+    if (label !== 'low') problems.push(`${RUNTIME_NODE} is labelled ${label ?? 'Medium (implicitly)'}, not Low`);
   }
   return problems;
 }

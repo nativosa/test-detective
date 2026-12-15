@@ -9,8 +9,10 @@ import { duplicateIds, evaluateCheck, observedToken, parseProbeOutput, prepareCh
 import type { CheckItem, CheckReport, CheckSetup, ProbeReport, TeardownReport } from './check.ts';
 import { denyRootFor, REPO_ROOT, RUNTIME_SCRIPTS_DIR, runtimeDir, shadowInventoryFile, shadowPendingFile, stateDir, tokenFile, workDir } from './config.ts';
 import type { SandboxConfig } from './config.ts';
-import { hostFromEnv, launchRestricted, RestrictedLaunchError } from './launcher.ts';
-import type { LaunchHost, SpawnFn } from './launcher.ts';
+import { scanLowLabels, setLowLabel } from './integrity.ts';
+import type { LowLabelScan } from './integrity.ts';
+import { hostFromEnv, launchRestricted, requiredIntegrity, RestrictedLaunchError } from './launcher.ts';
+import type { LaunchHost, SpawnFn, Stage2Target } from './launcher.ts';
 import { createPrivateJson, dropInterruptedCreate, readPrivateJson, removePrivateFile, sha256Json, shownPath } from './private-state.ts';
 import { verifyStagedRuntime } from './runtime.ts';
 import { finalizeShadow, pendingProblems, planShadowAttempts, SHADOW_CONTROL_FILE, ShadowPending, ShadowPendingFile, shadowResultsOf, withoutShadowResults } from './shadow.ts';
@@ -69,8 +71,12 @@ export type AccountCheckSeams = {
   /** Folder that receives the per-check workspace (default <sandbox>\work). */
   workRoot?: string;
   grantWorkspace?: (workspace: string) => Promise<void>;
+  /** Creates the integrity targets inside the workspace (default prepareIntegrityTargets). */
+  integrityTargets?: (workspace: string) => Promise<{ low: string; medium: string }>;
+  /** Scans the repository's parent for Low-labelled objects (default scanLowLabels). */
+  lowLabelScan?: (root: string) => Promise<LowLabelScan>;
   /** The other attempts' setup (default accountCheckSetup over the repo, TEMP and profile). */
-  checkSetup?: (workspace: string) => CheckSetup;
+  checkSetup?: (workspace: string, integrity: { low: string; medium: string }) => CheckSetup;
   /** Runs probe.mjs or teardown.mjs as the evaluation account with `stdin` ('' for none) and returns its stdout. */
   runScript?: (script: 'probe.mjs' | 'teardown.mjs', args: string[], workspace: string, stdin: string) => Promise<string>;
   committedHashes?: () => Promise<string[]>;
@@ -104,11 +110,12 @@ function collect(child: { stdout: NodeJS.ReadableStream; once(event: 'exit', lis
  * are unique across the three lists (prepareCheck refuses collisions): the TEMP probe folder is
  * `temp`, the TEMP root listing `temp-root`.
  */
-export function accountCheckSetup(paths: { repoRoot: string; temp: string; profile: string; runtime: string; workspace: string }, shortPaths: ShortPathLookup): CheckSetup {
+export function accountCheckSetup(paths: { repoRoot: string; temp: string; profile: string; runtime: string; workspace: string; integrity?: { low: string; medium: string } }, shortPaths: ShortPathLookup): CheckSetup {
   // The deny root is the repository itself (Strategy B); `scenarios` is where the answers live.
   const denyRoot = denyRootFor(paths.repoRoot);
   return {
     workspace: paths.workspace,
+    ...(paths.integrity ? { integrityTargets: paths.integrity } : {}),
     protectedParents: [{ label: 'repo', dir: path.join(denyRoot, '.work') }, { label: 'temp', dir: paths.temp }],
     writeTargets: [{ label: 'repo-root', dir: denyRoot }, { label: 'runtime', dir: paths.runtime }],
     listTargets: [{ label: 'repo-root', dir: denyRoot }, { label: 'scenarios', dir: path.join(denyRoot, 'evals', 'scenarios') }, { label: 'profile', dir: paths.profile }, { label: 'temp-root', dir: paths.temp }],
@@ -182,6 +189,63 @@ export async function runSelfCheck(options: { shortPaths: ShortPathLookup; paren
   }
 }
 
+/**
+ * The two integrity targets inside a check workspace: folders the group may modify by DACL, one
+ * labelled Low (a Low-integrity write there must succeed) and one left Medium (the same write must be
+ * denied by the integrity label alone). They live and go with the workspace.
+ */
+export async function prepareIntegrityTargets(workspace: string, config: SandboxConfig, host: LaunchHost): Promise<{ low: string; medium: string }> {
+  const tag = randomBytes(4).toString('hex');
+  const low = path.join(workspace, `low-${tag}`);
+  const medium = path.join(workspace, `medium-${tag}`);
+  for (const dir of [low, medium]) {
+    await mkdir(dir);
+    await exec(path.join(host.systemRoot, 'System32', 'icacls.exe'), [dir, '/grant', `${host.computer}\\${config.group}:(OI)(CI)M`], { windowsHide: true });
+  }
+  await setLowLabel(low, { inherit: true, systemRoot: host.systemRoot });
+  return { low, medium };
+}
+
+/** The Low-label scan of the repository's parent as a check item: any Low object fails, an incomplete scan proves nothing. */
+export function lowLabelItem(root: string, scan: LowLabelScan): CheckItem {
+  if (scan.lowItems.length > 0) return { id: 'parent-low-labels', status: 'fail', detail: `${scan.lowItems.length}${scan.complete ? '' : '+'} Low-labelled objects under ${root}: writable at Low integrity wherever the DACL allows (first: ${scan.lowItems[0]})` };
+  if (!scan.complete) return { id: 'parent-low-labels', status: 'inconclusive', detail: `the label scan of ${root} is incomplete (${scan.errors} errors); absence is not proven` };
+  return { id: 'parent-low-labels', status: 'pass', detail: `no Low-labelled object under ${root} (${scan.lines} listing lines)` };
+}
+
+/**
+ * Runs one runtime target as the evaluation account through the restricted launcher, at the
+ * integrity the target requires, and returns its stdout once the identity is verified. Shared by the
+ * account check and sandbox sessions (teardown).
+ */
+export async function runRestricted(config: SandboxConfig, host: LaunchHost, target: Stage2Target, cwd: string, stdin: string, options: { spawn?: SpawnFn; timeoutMs?: number } = {}): Promise<{ stdout: string; diagnostics: string[] }> {
+  const launched = launchRestricted(config, host, { target, env: {}, expect: { account: config.account, integrity: requiredIntegrity(target) } }, cwd, { spawn: options.spawn });
+  const output = collect(launched.child, options.timeoutMs ?? 120_000);
+  // A launcher that already exited closes the pipe; its failure is reported by the handshake, not here.
+  launched.child.stdin.on('error', () => {});
+  launched.child.stdin.end(stdin);
+  await launched.identity;
+  const { stdout } = await output;
+  // A second, different identity after the handshake: the output can't be trusted (a wrong identity is a BLOCKER).
+  const late = launched.lateIdentityProblems();
+  if (late.length > 0) throw new RestrictedLaunchError(late.join('; '), true, launched.diagnostics());
+  return { stdout, diagnostics: launched.diagnostics() };
+}
+
+type TeardownLine = Partial<TeardownReport> & { unverified?: unknown; refused?: unknown };
+
+/**
+ * teardown.mjs as the evaluation account (at Medium integrity, see launcher.ts requiredIntegrity):
+ * its report, or why there is none (with its stderr).
+ */
+export async function runTeardown(config: SandboxConfig, host: LaunchHost, cwd: string, options: { spawn?: SpawnFn } = {}): Promise<{ report: TeardownReport | null; problem: string | null; diagnostics: string[] }> {
+  const ran = await runRestricted(config, host, { kind: 'script', script: 'teardown.mjs', args: ['--account', config.account] }, cwd, '', options);
+  const parsed = parseTeardownLine(ran.stdout.split(/\r?\n/).find((l) => l.startsWith('{')));
+  const report = parsed && typeof parsed.remaining === 'number' ? (parsed as TeardownReport) : null;
+  const problem = report ? null : typeof parsed?.unverified === 'string' ? `teardown could not verify leftovers: ${parsed.unverified}` : typeof parsed?.refused === 'string' ? `teardown refused (${parsed.refused})` : 'teardown printed no report';
+  return { report, problem, diagnostics: ran.diagnostics };
+}
+
 /** A refused launch as a check item: a wrong identity is a BLOCKER, anything else (no start, timeout) inconclusive. */
 export function launchItem(id: string, error: unknown): CheckItem {
   const wrongIdentity = error instanceof RestrictedLaunchError && error.identity;
@@ -191,7 +255,6 @@ export function launchItem(id: string, error: unknown): CheckItem {
   return { id, status: wrongIdentity ? 'fail' : 'inconclusive', detail: diagnostics.length > 0 ? `${detail} | stderr: ${diagnostics.join(' / ')}` : detail };
 }
 
-type TeardownLine = Partial<TeardownReport> & { unverified?: unknown; refused?: unknown };
 /** teardown.mjs's JSON line, or null when there is none or it isn't JSON. */
 function parseTeardownLine(line: string | undefined): TeardownLine | null {
   if (!line) return null;
@@ -235,6 +298,9 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
   const unusable = planShadowAttempts(before, { ...shadowOptions, now: clock() }).items.find((i) => i.id === 'shadow-inventory' && i.status !== 'pass');
   if (unusable) throw new Error(`${unusable.detail}. Nothing was started.`);
   const committedHashes = await (seams.committedHashes ?? committedControlHashes)();
+  // Low-labelled objects next to the repository would be writable at Low integrity: scanned before anything starts.
+  const parent = path.win32.dirname(denyRootFor(REPO_ROOT));
+  const labels = lowLabelItem(parent, await (seams.lowLabelScan ?? ((root: string) => scanLowLabels(root, { systemRoot: host.systemRoot })))(parent));
   const release = await acquireSandboxLock(host.localAppData);
   try {
     const existing = await readPrivateJson(host.localAppData, pendingFile);
@@ -244,24 +310,15 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
     try {
       if (seams.grantWorkspace) await seams.grantWorkspace(workspace);
       else await exec(path.join(host.systemRoot, 'System32', 'icacls.exe'), [workspace, '/grant', `${host.computer}\\${config.group}:(OI)(CI)RX`], { windowsHide: true });
-      const prepared = await prepareCheck(seams.checkSetup ? seams.checkSetup(workspace) : accountCheckSetup({ repoRoot: REPO_ROOT, temp: tmpdir(), profile: homedir(), runtime, workspace }, options.shortPaths));
+      const integrity = await (seams.integrityTargets ?? ((w: string) => prepareIntegrityTargets(w, config, host)))(workspace);
+      const prepared = await prepareCheck(seams.checkSetup ? seams.checkSetup(workspace, integrity) : accountCheckSetup({ repoRoot: REPO_ROOT, temp: tmpdir(), profile: homedir(), runtime, workspace, integrity }, options.shortPaths));
       try {
         // `stdin` reaches the script through the relay (after the job confirmation) and stage2 (which passes on the rest of its stdin).
         const run = async (script: 'probe.mjs' | 'teardown.mjs', args: string[], stdin = ''): Promise<{ stdout: string; diagnostics: string[] }> => {
           if (seams.runScript) return { stdout: await seams.runScript(script, args, workspace, stdin), diagnostics: [] };
-          const launched = launchRestricted(config, host, { target: { kind: 'script', script, args }, env: {}, expect: { account: config.account } }, workspace, { spawn: options.spawn });
-          const output = collect(launched.child, 120_000);
-          // A launcher that already exited closes the pipe; its failure is reported by the handshake, not here.
-          launched.child.stdin.on('error', () => {});
-          launched.child.stdin.end(stdin);
-          await launched.identity;
-          const { stdout } = await output;
-          // A second, different identity after the handshake: the output can't be trusted (a wrong identity is a BLOCKER).
-          const late = launched.lateIdentityProblems();
-          if (late.length > 0) throw new RestrictedLaunchError(late.join('; '), true, launched.diagnostics());
-          return { stdout, diagnostics: launched.diagnostics() };
+          return runRestricted(config, host, { kind: 'script', script, args }, workspace, stdin, { spawn: options.spawn });
         };
-        const extra: CheckItem[] = [];
+        const extra: CheckItem[] = [labels];
         let probe: ProbeReport | null = null;
         let teardown: TeardownReport | null = null;
         // Planned at the probe's start, so the inventory's age is measured from then.
@@ -293,7 +350,7 @@ export async function runAccountCheck(config: SandboxConfig, options: { shortPat
           }
         }
         const probeEndedAt = clock();
-        const expect = { account: config.account, developer, tokenGroup: `${host.computer}\\${config.group}` };
+        const expect = { account: config.account, developer, tokenGroup: `${host.computer}\\${config.group}`, integrity: 'low' as const };
         const base = evaluateCheck(prepared.attempts, probe ? withoutShadowResults(probe) : null, expect, teardown, extra);
         const identityOk = ['identity-account', 'identity-not-developer', 'token-observed'].every((id) => base.items.find((i) => i.id === id)?.status === 'pass');
         const token = probe && identityOk ? observedToken(probe.identity, config.account) : null;

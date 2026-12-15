@@ -6,7 +6,9 @@
 .DESCRIPTION
   Called only by src/eval/sandbox/launcher.ts, never by hand. The request comes from the
   TD_LAUNCH_REQUEST environment variable (JSON, no secrets) and is re-validated here:
-  - the executable is always "$env:ProgramFiles\nodejs\node.exe";
+  - the executable is "<runtime>\bin\node.exe" (the runtime's Low-labelled copy: the child runs at
+    Low integrity) or "$env:ProgramFiles\nodejs\node.exe" (Medium, for teardown only; stage2 and the
+    host check the integrity the child reports);
   - the only script is <runtime>\bin\stage2.mjs, the only other argument a base64 header;
   - the credential is always "$env:LOCALAPPDATA\test-detective\eval-account.xml" (DPAPI, readable
     only by the developer), and its user name must be exactly COMPUTER\account.
@@ -45,9 +47,10 @@ $drivePath = '^[A-Za-z]:\\[^\\<>:"|?*]+(\\[^\\<>:"|?*]+)*$'
 
 if ($request.account -notmatch '^[A-Za-z][A-Za-z0-9-]{1,19}$') { Stop-Launch 'Invalid account name.' 90 }
 if ($request.account -eq $env:USERNAME) { Stop-Launch 'The evaluation account cannot be the current user.' 90 }
-if ($request.node -ne $expectedNode) { Stop-Launch "Only $expectedNode may be started." 90 }
 if ($request.credentialFile -ne $expectedCredential) { Stop-Launch 'Unexpected credential file.' 90 }
 if ($request.runtime -notmatch $drivePath -or $request.cwd -notmatch $drivePath) { Stop-Launch 'Runtime and cwd must be absolute drive paths.' 90 }
+$runtimeNode = Join-Path $request.runtime 'bin\node.exe'
+if ($request.node -ne $expectedNode -and $request.node -ne $runtimeNode) { Stop-Launch "Only $expectedNode or the runtime's bin\node.exe may be started." 90 }
 # Normalized paths only (no '.', '..', doubled or trailing separators): the runtime is <root>\runtime
 # and the working directory lies under the sibling <root>\work\.
 foreach ($p in $request.runtime, $request.cwd) {
@@ -59,7 +62,8 @@ if (-not $request.cwd.StartsWith("$workRoot\", [System.StringComparison]::Ordina
 $stage2 = Join-Path $request.runtime 'bin\stage2.mjs'
 if (-not (Test-Path -LiteralPath $stage2 -PathType Leaf)) { Stop-Launch 'stage2.mjs not found in the runtime.' 90 }
 if (-not (Test-Path -LiteralPath $request.cwd -PathType Container)) { Stop-Launch 'The working directory does not exist.' 90 }
-foreach ($p in $request.runtime, (Join-Path $request.runtime 'bin'), $stage2, $workRoot, $request.cwd) {
+if (-not (Test-Path -LiteralPath $request.node -PathType Leaf)) { Stop-Launch 'The Node executable was not found.' 90 }
+foreach ($p in $request.runtime, (Join-Path $request.runtime 'bin'), $stage2, $workRoot, $request.cwd, $request.node) {
   if ((Get-Item -LiteralPath $p -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { Stop-Launch 'The runtime and the working directory must not be links.' 90 }
 }
 if ($request.header -notmatch '^[A-Za-z0-9+/]+={0,2}$' -or $request.header.Length -gt 24000) { Stop-Launch 'The stage2 header must be base64 (at most 24000 characters).' 90 }
@@ -71,12 +75,12 @@ if ($credential -isnot [System.Management.Automation.PSCredential] -or $credenti
 Add-Type -Path (Join-Path $PSScriptRoot 'TdSandboxRelay.cs')
 
 $info = New-Object System.Diagnostics.ProcessStartInfo
-$info.FileName = $expectedNode
+$info.FileName = $request.node
 # Both parts were validated above: a path without quotes and a base64 string.
 $info.Arguments = "`"$stage2`" $($request.header)"
 # CreateProcessWithLogonW takes at most 1024 characters of command line, which .NET builds as
 # "<FileName>" <Arguments>; refuse here too (launcher.ts MAX_LOGON_COMMAND_LINE), before any logon.
-$commandLineLength = $expectedNode.Length + 3 + $info.Arguments.Length
+$commandLineLength = $request.node.Length + 3 + $info.Arguments.Length
 if ($commandLineLength -gt 1023) { Stop-Launch "The command line would be $commandLineLength characters; at most 1023 are accepted. Large inputs go over stdin." 90 }
 $info.WorkingDirectory = $request.cwd
 $info.UserName = $request.account

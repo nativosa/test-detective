@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { appendFile, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, test } from 'node:test';
+import { promisify } from 'node:util';
 import { REPO_ROOT, RUNTIME_SCRIPTS_DIR } from '../sandbox/config.ts';
-import { buildRuntimeManifest, dependencyClosure, forbiddenReason, manifestSha256, resolvesInside, RUNTIME_MANIFEST, RUNTIME_PACKAGE_JSON, runtimeSources, stageRuntime, stageSandboxRuntime, verifyRuntime, verifyStagedRuntime } from '../sandbox/runtime.ts';
+import { integrityLabel } from '../sandbox/integrity.ts';
+import { buildRuntimeManifest, dependencyClosure, forbiddenReason, hostNode, manifestSha256, resolvesInside, RUNTIME_MANIFEST, RUNTIME_PACKAGE_JSON, runtimeSources, stageRuntime, stageSandboxRuntime, verifyRuntime, verifyStagedRuntime } from '../sandbox/runtime.ts';
 import { CONFIG_FILES } from '../workspace.ts';
 import { tempDir } from './helpers.ts';
 
@@ -122,6 +125,7 @@ describe('runtime manifest, staging and verification', () => {
       'app/package.json',
       'app/src/mcp/main.ts',
       'app/src/mcp/server.ts',
+      'bin/node.exe',
       'bin/probe.mjs',
       'bin/stage2.mjs',
       'bin/teardown.mjs',
@@ -135,7 +139,24 @@ describe('runtime manifest, staging and verification', () => {
     assert.equal(manifest.claudeVersion, '0.3.302');
     assert.ok(manifest.files.every((f) => /^[0-9a-f]{64}$/.test(f.sha256)));
     assert.equal(manifest.files.find((f) => f.path === 'app/package.json')!.source, 'generated');
+    // The Low-integrity sandbox's Node: the host's installation, pinned by hash, never a repo file.
+    const node = manifest.files.find((f) => f.path === 'bin/node.exe')!;
+    assert.deepEqual([node.source, node.sha256], ['host:nodejs/node.exe', createHash('sha256').update(await readFile(hostNode())).digest('hex')]);
     assert.doesNotMatch(JSON.stringify(manifest), /truth|evals\/|artifacts|settings\.local|agents|playwright|src\/agent|nested|test\//);
+  });
+
+  test('staging labels only the runtime copy of Node Low; verification refuses a copy that lost its label; the host node.exe is untouched', { skip: process.platform !== 'win32' && 'Windows only' }, async (t) => {
+    const repo = await tempDir(t, 'td-runtime-repo-');
+    await fakeRepo(repo);
+    const manifest = await buildRuntimeManifest(repo);
+    const dest = path.join(await tempDir(t, 'td-runtime-dest-'), 'runtime');
+    await stageRuntime(repo, manifest, dest);
+    const staged = path.join(dest, 'bin', 'node.exe');
+    assert.equal(await integrityLabel(staged), 'low');
+    assert.equal(await integrityLabel(hostNode()), null);
+    // A Medium relabel (what a careless copy would leave) is refused.
+    await promisify(execFile)('icacls', [staged, '/setintegritylevel', 'medium'], { windowsHide: true });
+    assert.deepEqual(await verifyRuntime(dest, manifest), ['bin/node.exe is labelled medium, not Low']);
   });
 
   test('stages byte-identical copies, then detects changed, extra and missing files and links', async (t) => {
@@ -296,9 +317,10 @@ describe('separation and backward compatibility', () => {
     for (const f of seen) assert.doesNotMatch(readFileSync(f, 'utf8'), /^\s*import\s(?!type\s)[^;]*from\s+['"]@anthropic-ai\/claude-agent-sdk['"]/m, f);
   });
 
-  test('the live evaluation path does not use the sandbox yet: live.ts, isolation.ts and workspace.ts never import it', () => {
-    for (const f of ['live.ts', 'isolation.ts', 'workspace.ts', 'main.ts']) {
+  test('only live.ts (sandbox sessions, behind --sandbox) uses the sandbox; isolation.ts, workspace.ts and the eval CLI never import it', () => {
+    for (const f of ['isolation.ts', 'workspace.ts', 'main.ts']) {
       assert.ok(!importsOf(path.join(REPO_ROOT, 'src', 'eval', f)).some((s) => s.includes('sandbox')), f);
     }
+    assert.ok(importsOf(path.join(REPO_ROOT, 'src', 'eval', 'live.ts')).some((s) => s.includes('sandbox/claude-spawn')), 'live.ts wires the sandbox spawner');
   });
 });

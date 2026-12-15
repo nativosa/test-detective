@@ -185,7 +185,7 @@ async function live(argv: string[]): Promise<never> {
   });
   console.error(
     `eval live: ${request.scenarioId}, budget $${request.args.maxBudgetUsd} (SDK estimate), ${request.args.maxTurns} turns, ` +
-      `${request.args.timeoutMs / 1000}s, auth ${request.args.auth}. One session, no retries.`,
+      `${request.args.timeoutMs / 1000}s, auth ${request.args.auth}, ${request.sandbox ? 'SANDBOX (evaluation account, Low integrity)' : 'as the developer (no sandbox)'}. One session, no retries.`,
   );
   try {
     const r = await runLiveEvaluation(request, { repoRoot, signal: interrupt.signal });
@@ -195,6 +195,9 @@ async function live(argv: string[]): Promise<never> {
       '',
       `- Run: \`${r.runDir}\``,
       r.outcome.harness.detail ? `- Harness: ${r.outcome.harness.detail}` : null,
+      r.outcome.sandbox
+        ? `- Sandbox: ${r.outcome.sandbox.identity ? `${r.outcome.sandbox.identity.username} at ${r.outcome.sandbox.identity.integrity} integrity` : 'identity not verified'}, teardown ${r.outcome.sandbox.teardown ? `${r.outcome.sandbox.teardown.remaining} remaining` : (r.outcome.sandbox.teardownProblem ?? 'not run')}${r.outcome.sandbox.failure ? `; INFRASTRUCTURE FAILURE: ${r.outcome.sandbox.failure}` : ''}`
+        : '- Sandbox: not used (session ran as the developer)',
       r.result?.issues.length ? `- Issues: ${r.result.issues.join('; ')}` : null,
       `- Transcript: ${r.transcriptMessages} message(s); workspace ${r.outcome.cleanup.removed ? 'removed' : `NOT removed (${r.outcome.cleanup.error})`}` +
         (r.outcome.cleanup.removed && r.outcome.cleanup.transient?.length ? ` after ${r.outcome.cleanup.transient.length} retried attempt(s) over ${r.outcome.cleanup.elapsedMs} ms` : ''),

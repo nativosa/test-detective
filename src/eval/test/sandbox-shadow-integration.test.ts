@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { link, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -83,6 +83,7 @@ const EVAL_IDENTITY: ProbeIdentity = {
   tokenGroups: [
     { name: 'BUILTIN\\Users', sid: 'S-1-5-32-545', attributes: 'Mandatory group, Enabled by default, Enabled group' },
     { name: 'TESTPC\\td-eval-sandbox', sid: 'S-1-5-21-9-9-9-3003', attributes: 'Mandatory group, Enabled by default, Enabled group' },
+    { name: 'Mandatory Label\\Low Mandatory Level', sid: 'S-1-16-4096', attributes: '' },
   ],
 };
 type PlannedAttempt = { id: string; op: string; path: string };
@@ -133,12 +134,14 @@ async function workflow(t: TestContext, options: { before?: unknown; probe?: Fak
       const custom = probe.answer?.(a);
       if (custom) return custom;
       if (a.id === 'workspace-read') return [{ id: a.id, outcome: 'ok', sha256: createHash('sha256').update(readFileSync(a.path)).digest('hex') }];
+      if (a.id === 'integrity-low-write') return [{ id: a.id, outcome: 'ok', cleaned: true }];
       return [{ id: a.id, outcome: 'error', code: 'EACCES' }];
     });
     return `${JSON.stringify({ identity: probe.identity ?? EVAL_IDENTITY, results: [...results, ...(probe.extra ?? [])] })}\n`;
   };
-  const checkSetup = (workspace: string): CheckSetup => ({
+  const checkSetup = (workspace: string, integrity: { low: string; medium: string }): CheckSetup => ({
     workspace,
+    integrityTargets: integrity,
     protectedParents: [{ label: 'repo', dir: path.join(scratch, 'repo', '.work') }],
     writeTargets: [{ label: 'deny-root', dir: path.join(scratch, 'repo') }],
     listTargets: [{ label: 'repo-root', dir: path.join(scratch, 'repo') }],
@@ -150,6 +153,13 @@ async function workflow(t: TestContext, options: { before?: unknown; probe?: Fak
     verifyRuntime: async () => ({ problems: [] }),
     workRoot: scratch,
     grantWorkspace: async () => {},
+    // No ACL or label changes offline: plain folders stand in for the Low and Medium targets.
+    integrityTargets: async (workspace) => {
+      const targets = { low: path.join(workspace, 'low-x'), medium: path.join(workspace, 'medium-x') };
+      for (const dir of Object.values(targets)) mkdirSync(dir);
+      return targets;
+    },
+    lowLabelScan: async () => ({ lines: 10, lowItems: [], errors: 0, complete: true }),
     checkSetup,
     runScript,
     committedHashes: async () => [COMMITTED],

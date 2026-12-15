@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { credentialFile, DEFAULT_SANDBOX, LAUNCHER_SCRIPT, RUNTIME_SCRIPTS_DIR } from '../sandbox/config.ts';
 import { prepareCheck, probePlan } from '../sandbox/check.ts';
-import { buildLaunch, effectiveCommandLine, encodeHeader, hostFromEnv, identityProblems, launchRestricted, MAX_LOGON_COMMAND_LINE, parseIdentityLine, RestrictedLaunchError } from '../sandbox/launcher.ts';
+import { buildLaunch, effectiveCommandLine, encodeHeader, hostFromEnv, identityProblems, launchRestricted, MAX_LOGON_COMMAND_LINE, parseIdentityLine, requiredIntegrity, RestrictedLaunchError } from '../sandbox/launcher.ts';
 import { accountCheckSetup } from '../sandbox/run-check.ts';
 import type { LaunchHost, SandboxIdentity, SpawnFn, Stage2Header } from '../sandbox/launcher.ts';
 import { tempDir } from './helpers.ts';
@@ -31,12 +31,12 @@ const HOST: LaunchHost = {
   developer: { username: 'dev', home: 'C:\\Users\\dev', sid: 'S-1-5-21-1-2-3-1001' },
 };
 const header = (edit: (h: Stage2Header) => void = () => {}): Stage2Header => {
-  const h: Stage2Header = { target: { kind: 'script', script: 'probe.mjs', args: ['e30='] }, env: {}, expect: { account: 'td-eval' } };
+  const h: Stage2Header = { target: { kind: 'script', script: 'probe.mjs', args: ['e30='] }, env: {}, expect: { account: 'td-eval', integrity: 'low' } };
   edit(h);
   return h;
 };
 const CWD = 'C:\\td-eval\\work\\check-1';
-const GOOD: SandboxIdentity = { username: 'td-eval', domain: 'TESTPC', home: 'C:\\Users\\td-eval', sid: 'S-1-5-21-1-2-3-2002' };
+const GOOD: SandboxIdentity = { username: 'td-eval', domain: 'TESTPC', home: 'C:\\Users\\td-eval', sid: 'S-1-5-21-1-2-3-2002', integrity: 'low' };
 
 describe('launch request', () => {
   test('starts Windows PowerShell on launch-as.ps1 with a minimal environment and no secret anywhere', () => {
@@ -46,7 +46,8 @@ describe('launch request', () => {
     assert.deepEqual(Object.keys(launch.env).sort(), ['COMPUTERNAME', 'LOCALAPPDATA', 'PATH', 'ProgramFiles', 'SystemRoot', 'TD_LAUNCH_REQUEST', 'TEMP', 'TMP', 'USERNAME', 'USERPROFILE', 'windir']);
     assert.deepEqual(launch.request, {
       account: 'td-eval',
-      node: 'C:\\Program Files\\nodejs\\node.exe',
+      // The probe runs at Low integrity: from the runtime's Low-labelled copy of Node.
+      node: 'C:\\td-eval\\runtime\\bin\\node.exe',
       credentialFile: 'C:\\Users\\dev\\AppData\\Local\\test-detective\\eval-account.xml',
       runtime: 'C:\\td-eval\\runtime',
       cwd: CWD,
@@ -55,6 +56,20 @@ describe('launch request', () => {
     assert.deepEqual(JSON.parse(Buffer.from(launch.request.header, 'base64').toString('utf8')), header());
     assert.equal(launch.request.credentialFile, credentialFile(HOST.localAppData), 'only the path, never the contents');
     assert.doesNotMatch(JSON.stringify(launch), /password|ANTHROPIC|OAUTH|apiKey/i);
+  });
+
+  test('Low integrity for the probe and Claude Code (runtime node), Medium for teardown only (host node); any other pairing is refused', () => {
+    const teardown: Stage2Header = { target: { kind: 'script', script: 'teardown.mjs', args: ['--account', 'td-eval'] }, env: {}, expect: { account: 'td-eval', integrity: 'medium' } };
+    assert.equal(buildLaunch(DEFAULT_SANDBOX, HOST, teardown, CWD).request.node, 'C:\\Program Files\\nodejs\\node.exe');
+    const claude: Stage2Header = { target: { kind: 'claude', args: [] }, env: {}, expect: { account: 'td-eval', integrity: 'low' } };
+    assert.equal(buildLaunch(DEFAULT_SANDBOX, HOST, claude, CWD).request.node, 'C:\\td-eval\\runtime\\bin\\node.exe');
+    assert.equal(requiredIntegrity(claude.target), 'low');
+    assert.equal(requiredIntegrity(teardown.target), 'medium');
+    assert.throws(() => buildLaunch(DEFAULT_SANDBOX, HOST, header((h) => (h.expect.integrity = 'medium')), CWD), /probe\.mjs target runs at low integrity, not medium/);
+    assert.throws(() => buildLaunch(DEFAULT_SANDBOX, HOST, { ...teardown, expect: { account: 'td-eval', integrity: 'low' } }, CWD), /teardown\.mjs target runs at medium integrity/);
+    assert.throws(() => buildLaunch(DEFAULT_SANDBOX, HOST, { ...claude, expect: { account: 'td-eval', integrity: 'medium' } }, CWD), /claude target runs at low integrity/);
+    // Claude's arguments never travel on the command line.
+    assert.throws(() => encodeHeader({ ...claude, target: { kind: 'claude', args: ['--verbose'] as unknown as [] } }), /over stdin/);
   });
 
   test('the inherited environment never leaks into the launch, whatever the host process holds', () => {
@@ -103,6 +118,15 @@ describe('identity handshake', () => {
     assert.match(identityProblems({ ...GOOD, home: 'C:\\Users\\DEV' }, DEFAULT_SANDBOX, HOST).join(), /developer profile/);
     assert.match(identityProblems({ ...GOOD, domain: 'CORP' }, DEFAULT_SANDBOX, HOST).join(), /not this computer/);
     assert.match(identityProblems({ ...GOOD, sid: null }, DEFAULT_SANDBOX, HOST).join(), /no SID/);
+  });
+
+  test('with an expected integrity, anything but exactly that level (or an unknown one) is refused', () => {
+    assert.deepEqual(identityProblems(GOOD, DEFAULT_SANDBOX, HOST, 'low'), []);
+    assert.match(identityProblems({ ...GOOD, integrity: 'medium' }, DEFAULT_SANDBOX, HOST, 'low').join(), /runs at medium integrity, expected low/);
+    assert.match(identityProblems({ ...GOOD, integrity: null }, DEFAULT_SANDBOX, HOST, 'low').join(), /unknown integrity/);
+    assert.match(identityProblems({ ...GOOD, integrity: 'low' }, DEFAULT_SANDBOX, HOST, 'medium').join(), /expected medium/);
+    const { integrity: _, ...old } = GOOD;
+    assert.equal(parseIdentityLine(`TD-SANDBOX-IDENTITY ${JSON.stringify(old)}`)?.integrity, null, 'an identity line without integrity never counts as Low');
   });
 
   class FakeChild extends EventEmitter {
@@ -257,10 +281,13 @@ describe('runtime scripts run as the developer only where they must refuse or on
   const me = userInfo().username;
   // What the relay writes once the child is in its job (TdSandboxRelay.cs); sandbox-relay.test.ts runs the real relay.
   const GO = 'TD-JOB-ASSIGNED\n';
+  // These run stage2 from the host's node.exe as the developer, so at Medium integrity
+  // (sandbox-lowintegrity.test.ts runs it from a Low-labelled copy).
+  const medium = (edit: (h: Stage2Header) => void = () => {}) => header((h) => ((h.expect.integrity = 'medium'), edit(h)));
 
   test('stage2 starts nothing, not even its identity check, until the launcher confirms the job object', async () => {
     for (const input of ['', 'hello\n', 'TD-JOB-ASSIGNED', 'TD-JOB-ASSIGNEDX\n', Buffer.from([0xef, 0xbb, ...Buffer.from('TD-JOB-ASSIGNED\n')])]) {
-      const r = await runNode([stage2, b64(header((h) => (h.expect.account = me)))], input);
+      const r = await runNode([stage2, b64(medium((h) => (h.expect.account = me)))], input);
       assert.equal(r.code, 95, JSON.stringify(input));
       assert.doesNotMatch(r.stderr, /TD-SANDBOX-IDENTITY/, 'no identity line: whoami never ran');
       assert.equal(r.stdout, '');
@@ -268,25 +295,35 @@ describe('runtime scripts run as the developer only where they must refuse or on
   });
 
   test('stage2 announces who it runs as and refuses to start anything under an unexpected account', async () => {
-    const r = await runNode([stage2, b64(header())], GO);
+    const r = await runNode([stage2, b64(medium())], GO);
     assert.equal(r.code, 97);
     const reported = parseIdentityLine(r.stderr.split(/\r?\n/)[0]!);
     assert.equal(reported?.username, me);
+    assert.equal(reported?.integrity, 'medium', 'the token integrity, from whoami');
     assert.equal(r.stdout, '', 'the probe never started');
   });
 
+  test('stage2 refuses to start anything at another integrity than the expected one (here Medium, expected Low)', async () => {
+    const r = await runNode([stage2, b64(header((h) => (h.expect.account = me)))], GO);
+    assert.equal(r.code, 97);
+    assert.match(r.stderr, /running at medium integrity, expected low; refusing/);
+    assert.equal(r.stdout, '');
+    const missing = await runNode([stage2, b64({ ...medium((h) => (h.expect.account = me)), expect: { account: me } })], GO);
+    assert.equal(missing.code, 97, 'a header without an expected integrity is refused');
+  });
+
   test('stage2 refuses an auth variable or an unknown target even under the expected account', async () => {
-    const auth = await runNode([stage2, b64(header((h) => ((h.expect.account = me), (h.env = { ANTHROPIC_API_KEY: 'x' }))))], GO);
+    const auth = await runNode([stage2, b64(medium((h) => ((h.expect.account = me), (h.env = { ANTHROPIC_API_KEY: 'x' }))))], GO);
     assert.equal(auth.code, 90);
     assert.match(auth.stderr, /ANTHROPIC_API_KEY is not allowed/);
-    const unknown = await runNode([stage2, b64({ target: { kind: 'script', script: '../../x.mjs', args: [] }, env: {}, expect: { account: me } })], GO);
+    const unknown = await runNode([stage2, b64({ target: { kind: 'script', script: '../../x.mjs', args: [] }, env: {}, expect: { account: me, integrity: 'medium' } })], GO);
     assert.equal(unknown.code, 90);
     assert.match(unknown.stderr, /unknown target/);
   });
 
   test('stage2 starts the allowlisted probe with inherited stdio when the account matches (with or without a leading BOM)', async () => {
     for (const go of [GO, `﻿${GO}`]) {
-      const r = await runNode([stage2, b64(header((h) => ((h.expect.account = me), (h.target = { kind: 'script', script: 'probe.mjs', args: [b64({ attempts: [], forbidden: [] })] }))))], go);
+      const r = await runNode([stage2, b64(medium((h) => ((h.expect.account = me), (h.target = { kind: 'script', script: 'probe.mjs', args: [b64({ attempts: [], forbidden: [] })] }))))], go);
       assert.equal(r.code, 0, r.stderr);
       assert.equal((JSON.parse(r.stdout) as { identity: { username: string } }).identity.username, me);
     }
@@ -340,7 +377,7 @@ describe('runtime scripts run as the developer only where they must refuse or on
   test('the launch command line stays under the CreateProcessWithLogonW limit for the probe ("-") and the teardown; a plan on the command line is refused before anything starts', async (t) => {
     const plan = await fullPlan(t);
     const cwd = 'C:\\td-eval\\work\\check-abcdef';
-    const launchOf = (script: 'probe.mjs' | 'teardown.mjs', args: string[]) => buildLaunch(DEFAULT_SANDBOX, HOST, { target: { kind: 'script', script, args }, env: {}, expect: { account: 'td-eval' } }, cwd);
+    const launchOf = (script: 'probe.mjs' | 'teardown.mjs', args: string[]) => buildLaunch(DEFAULT_SANDBOX, HOST, { target: { kind: 'script', script, args }, env: {}, expect: { account: 'td-eval', integrity: script === 'teardown.mjs' ? 'medium' : 'low' } }, cwd);
     for (const [script, args] of [['probe.mjs', ['-']], ['teardown.mjs', ['--account', 'td-eval']]] as const) {
       const length = effectiveCommandLine(launchOf(script, [...args]).request).length;
       assert.ok(length <= MAX_LOGON_COMMAND_LINE, `${script}: ${length}`);
@@ -350,7 +387,7 @@ describe('runtime scripts run as the developer only where they must refuse or on
     assert.throws(() => launchOf('probe.mjs', [legacy]), /command line would be \d{4,} characters; CreateProcessWithLogonW takes at most 1023/);
     assert.equal(MAX_LOGON_COMMAND_LINE, 1023);
     const script = readFileSync(LAUNCHER_SCRIPT, 'utf8');
-    assert.match(script, /\$commandLineLength = \$expectedNode\.Length \+ 3 \+ \$info\.Arguments\.Length\s+if \(\$commandLineLength -gt 1023\) \{ Stop-Launch [^}]* 90 \}/, 'launch-as.ps1 refuses too, before any logon');
+    assert.match(script, /\$commandLineLength = \$request\.node\.Length \+ 3 \+ \$info\.Arguments\.Length\s+if \(\$commandLineLength -gt 1023\) \{ Stop-Launch [^}]* 90 \}/, 'launch-as.ps1 refuses too, before any logon');
     assert.ok(script.indexOf('$commandLineLength -gt 1023') < script.indexOf('[TdSandboxRelay]::Run'));
   });
 

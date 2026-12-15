@@ -1,4 +1,4 @@
-import { windowsShortPaths } from '../live.ts';
+import { sandboxInitCheck, windowsShortPaths } from '../live.ts';
 import { verdictExitCode } from './check.ts';
 import { DEFAULT_SANDBOX, REPO_ROOT, runtimeDir } from './config.ts';
 import { hostFromEnv } from './launcher.ts';
@@ -14,11 +14,21 @@ import { buildRuntimeManifest, manifestSha256, stageSandboxRuntime } from './run
 //                                                   recorded after it (shadow-record.ts after); runs nothing
 //   node src/eval/sandbox/main.ts check --discard-shadow-pending <run ID>   removes that run's pending record (only that
 //                                                   one, intact and of this computer) so a new account check may run
+//   node src/eval/sandbox/main.ts check --claude-init   starts Claude Code in the sandbox, reads its account and MCP
+//                                                   server, closes it without a prompt (no model request); on success
+//                                                   records the readiness that eval live --sandbox requires
 // The setup planner has its own minimal entry point (setup-cli.ts), because setup.ps1 may run it elevated.
 // Exit codes: 0 ok / PASS, 1 error, 2 BLOCKER, 3 INCONCLUSIVE.
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
+  if (command === 'check' && rest[0] === '--claude-init') {
+    if (rest.length !== 1) throw new Error('check --claude-init takes no other argument.');
+    const report = await sandboxInitCheck(DEFAULT_SANDBOX);
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) console.error(`check --claude-init: not ready: ${report.problems.join('; ')}`);
+    return report.ok ? 0 : 3;
+  }
   if (command === 'runtime-manifest') {
     const manifest = await buildRuntimeManifest(REPO_ROOT);
     if (rest.includes('--stage')) {

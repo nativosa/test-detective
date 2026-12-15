@@ -112,6 +112,8 @@ const emptyState = (): SetupState => ({ schema: 2, computer: PC, account: null, 
 /** The root-attributes ACE (Step 1D.2G fix) and its journal record. */
 const rootAttributesAce = () => groupAce('Allow', ROOT_ATTRIBUTES, false, 0);
 const rootRecord = () => ({ path: 'C:\\td-eval', sid: GROUP_SID, rights: ROOT_ATTRIBUTES, inheritance: 0, propagation: 0 });
+/** The same ACE on the work folder (sandbox sessions) and its record. */
+const workRecord = () => ({ ...rootRecord(), path: 'C:\\td-eval\\work' });
 
 /** The inventory after a successful Apply, a staged runtime and an observed token. */
 function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
@@ -128,7 +130,7 @@ function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
     inv.sandbox = {
       root: pathInv('C:\\td-eval', [...fullAces(), rootAttributesAce()], true, true),
       runtime: pathInv('C:\\td-eval\\runtime', [...fullAces(), groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false)], true, true),
-      work: pathInv('C:\\td-eval\\work', fullAces(), true, true),
+      work: pathInv('C:\\td-eval\\work', [...fullAces(), rootAttributesAce()], true, true),
       reparsePoints: 0,
       runtimeScan: scan('C:\\td-eval\\runtime', [shape(true, [groupAce('Allow', RIGHTS.READ_AND_EXECUTE, true)], 40), shape(false, [groupAce('Allow', RIGHTS.READ_AND_EXECUTE, true, 0)], 974)]),
     };
@@ -138,7 +140,7 @@ function applied(edit: (inv: Inventory) => void = () => {}): Inventory {
       group: { name: 'td-eval-sandbox', sid: GROUP_SID, nonce: G_NONCE },
       denyAces: [{ path: REPO, sid: GROUP_SID, rights: RIGHTS.FULL_CONTROL, inheritance: 3, propagation: 0 }],
       fileDenies: PFILES.map((_, i) => fileRecord(i)),
-      rootAces: [rootRecord()],
+      rootAces: [rootRecord(), workRecord()],
       folders: ['C:\\td-eval', 'C:\\td-eval\\runtime', 'C:\\td-eval\\work'],
       credentialFile: inv.config.credentialFile,
     };
@@ -195,7 +197,7 @@ describe('setup plan (dry-run planning)', () => {
   test('a fresh machine: group, standard user, memberships, one deny ACE on the repository, three protected folders', () => {
     const plan = planSetup(inventory());
     assert.equal(plan.blocked, false);
-    assert.deepEqual(kinds(plan), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', ...PFILES.map(() => 'add-file-deny'), 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes']);
+    assert.deepEqual(kinds(plan), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', ...PFILES.map(() => 'add-file-deny'), 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes', 'add-root-attributes']);
     assert.deepEqual(plan.actions.filter((a) => a.requiresElevation).map((a) => a.kind), ['create-group', 'create-user', 'add-member', 'add-member']);
     assert.equal(plan.actions[2]!.group, USERS_SID);
     assert.match(plan.findings.find((f) => f.topic === 'deny-root')!.message, /C:\\GIT\\test-detective is NOT blocked: the evaluation account could read it today \(BUILTIN\\Users: Allow ReadAndExecute \(inherited\)/);
@@ -387,7 +389,7 @@ describe('I1: interrupted runs are reconciled from the journal (before and after
     assert.equal(plan.blocked, false, JSON.stringify(blockers(plan)));
     assert.deepEqual([plan.actions[0]!.kind, plan.actions[0]!.resolution, plan.actions[0]!.sid, plan.actions[0]!.nonce], ['resolve-pending', 'adopt', SID, NONCE]);
     assert.ok(!kinds(plan).includes('create-group'), 'no second group');
-    assert.deepEqual(kinds(plan).slice(1), ['create-user', 'add-member', 'add-member', 'add-deny-ace', ...PFILES.map(() => 'add-file-deny'), 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes']);
+    assert.deepEqual(kinds(plan).slice(1), ['create-user', 'add-member', 'add-member', 'add-deny-ace', ...PFILES.map(() => 'add-file-deny'), 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes', 'add-root-attributes']);
     assert.ok(plan.actions.every((a) => !/^remove-/.test(a.kind)), 'Apply never deletes anything');
     assert.equal(plan.actions.find((a) => a.kind === 'add-member' && a.group !== USERS_SID)!.group, SID, 'the account joins the adopted group by its SID');
     // Another nonce, or the right nonce under another SID once recorded: not adopted.
@@ -514,6 +516,7 @@ describe('rollback plan', () => {
       ['remove-deny-ace', REPO],
       ...PFILES.map((p) => ['remove-file-deny', p]),
       ['remove-root-attributes', 'C:\\td-eval'],
+      ['remove-root-attributes', 'C:\\td-eval\\work'],
       ['remove-folder', 'C:\\td-eval\\runtime'],
       ['remove-folder', 'C:\\td-eval\\work'],
       ['remove-folder', 'C:\\td-eval'],
@@ -539,6 +542,8 @@ describe('rollback plan', () => {
       ['forget-record', 'deny-ace', REPO],
       ...PFILES.map((p) => ['remove-file-deny', null, p]),
       ['remove-root-attributes', null, 'C:\\td-eval'],
+      // The work folder is gone, and its ACE with it: only the record is cleared.
+      ['forget-record', 'root-attributes', 'C:\\td-eval\\work'],
       ['forget-record', 'folder', 'C:\\td-eval\\runtime'],
       ['forget-record', 'folder', 'C:\\td-eval\\work'],
       ['remove-folder', null, 'C:\\td-eval'],
@@ -754,7 +759,7 @@ describe('R4b Step 1D.2F: a targeted deny on each listed file', () => {
     const denies = plan.actions.filter((a) => a.kind === 'add-file-deny');
     assert.deepEqual(denies.map((a) => [a.target, a.fileId, a.group, a.requiresElevation]), PFILES.map((p, i) => [p, fileIdOf(i), `${PC}\\td-eval-sandbox`, false]));
     for (const a of denies) assert.match(a.description, /Add one explicit Deny FullControl ACE for TESTPC\\td-eval-sandbox to the file .* only \(no inheritance; file identity [0-9a-f-]+\)\. The file's contents are never opened; every existing ACE stays\./);
-    assert.deepEqual(kinds(plan).filter((k) => k !== 'add-file-deny'), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes'], 'account, group, repository and folder operations as before, plus the root-attributes ACE');
+    assert.deepEqual(kinds(plan).filter((k) => k !== 'add-file-deny'), ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes', 'add-root-attributes'], 'account, group, repository and folder operations as before, plus the root-attributes ACEs on the root and the work folder');
     assert.equal(plan.actions.find((a) => a.kind === 'add-deny-ace')!.target, REPO);
     assert.notEqual(planWith(editFile(2, { fileId: '0000abcd-9999999999999999' })).sha256, plan.sha256, 'a replaced file changes the hash');
     assert.notEqual(planWith((inv) => (inv.protectedFiles.listJson = listJson(PFILES.slice(0, 4)))).sha256, plan.sha256, 'a shorter list changes the hash');
@@ -980,7 +985,7 @@ describe('Step 1D.2G fix: the root-attributes ACE on the sandbox root', () => {
   /** The real installation as it stands: everything applied except the new root ACE. */
   const installedWithoutRootAce = (edit: (inv: Inventory) => void = () => {}) => applied((inv) => {
     inv.sandbox.root.aces = fullAces();
-    inv.state!.rootAces = [];
+    inv.state!.rootAces = [workRecord()];
     edit(inv);
   });
 
@@ -999,11 +1004,12 @@ describe('Step 1D.2G fix: the root-attributes ACE on the sandbox root', () => {
     assert.deepEqual(failed(applied()), []);
     const cases: [string, (inv: Inventory) => void, string[]][] = [
       ['missing', (inv) => (inv.sandbox.root.aces = fullAces()), ['folder:td-eval']],
-      ['not recorded', (inv) => (inv.state!.rootAces = []), ['folder:td-eval']],
+      ['not recorded', (inv) => (inv.state!.rootAces = [workRecord()]), ['folder:td-eval']],
       ['inheritable', (inv) => (inv.sandbox.root.aces = [...fullAces(), groupAce('Allow', ROOT_ATTRIBUTES, false, FULL3)]), ['folder:td-eval']],
       ['broader rights', (inv) => (inv.sandbox.root.aces = [...fullAces(), groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false, 0)]), ['folder:td-eval']],
       ['twice', (inv) => inv.sandbox.root.aces.push(rootAttributesAce()), ['folder:td-eval']],
-      ['on work as well', (inv) => inv.sandbox.work.aces.push(rootAttributesAce()), ['folder:work']],
+      ['twice on work', (inv) => inv.sandbox.work.aces.push(rootAttributesAce()), ['folder:work']],
+      ['on runtime as well', (inv) => inv.sandbox.runtime.aces.push(rootAttributesAce()), ['folder:runtime']],
       ['for someone else', (inv) => (inv.sandbox.root.aces = [...fullAces(), { ...rootAttributesAce(), sid: 'S-1-5-11', identity: 'NT AUTHORITY\\Authenticated Users' }]), ['folder:td-eval']],
     ];
     for (const [name, edit, expected] of cases) assert.deepEqual(failed(applied(edit)), expected, name);
@@ -1011,7 +1017,7 @@ describe('Step 1D.2G fix: the root-attributes ACE on the sandbox root', () => {
 
   test('unexpected root ACLs block: an unrecorded ACE, a recorded one that is gone, or any other grant', () => {
     assert.match(blockers(planSetup(installedWithoutRootAce((inv) => inv.sandbox.root.aces.push(rootAttributesAce())))).join(), /root-attributes ACE for TESTPC\\td-eval-sandbox that this script did not record/);
-    assert.match(blockers(planSetup(installedWithoutRootAce((inv) => (inv.state!.rootAces = [rootRecord()])))).join(), /recorded for C:\\td-eval is gone; run -Remove/);
+    assert.match(blockers(planSetup(installedWithoutRootAce((inv) => (inv.state!.rootAces = [rootRecord(), workRecord()])))).join(), /recorded for C:\\td-eval is gone; run -Remove/);
     for (const extra of [groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false, 0), groupAce('Allow', ROOT_ATTRIBUTES, false, FULL3), users(false, 0)]) {
       const plan = planSetup(installedWithoutRootAce((inv) => inv.sandbox.root.aces.push(extra)));
       assert.match(blockers(plan).join(), /C:\\td-eval was created by this script but its ACL is no longer exactly the planned one/, JSON.stringify(extra));
@@ -1032,17 +1038,50 @@ describe('Step 1D.2G fix: the root-attributes ACE on the sandbox root', () => {
     assert.match(blockers(planSetup(installedWithoutRootAce((inv) => (inv.state!.pending = pending('add-root-attributes', 'D:\\elsewhere'))))).join(), /pass the same -SandboxRoot/);
   });
 
-  test('Remove takes out exactly the recorded ACE first; an ACE already gone only clears the record; a record for another root blocks; old journals parse', () => {
+  test('Remove takes out exactly the recorded ACEs (root and work) first; an ACE already gone only clears the record; a record for another root blocks; old journals parse', () => {
     const plan = planRemoval(applied());
     const at = plan.actions.findIndex((a) => a.kind === 'remove-root-attributes');
-    assert.deepEqual(plan.actions[at]!.ace, rootRecord());
-    assert.ok(at < plan.actions.findIndex((a) => a.kind === 'remove-folder'), 'before the folders');
+    assert.deepEqual(plan.actions.filter((a) => a.kind === 'remove-root-attributes').map((a) => a.ace), [rootRecord(), workRecord()]);
+    const last = plan.actions.map((a) => a.kind).lastIndexOf('remove-root-attributes');
+    assert.ok(last < plan.actions.findIndex((a) => a.kind === 'remove-folder'), 'before the folders');
+    assert.ok(at >= 0);
     assert.ok(planRemoval(applied((inv) => (inv.sandbox.root.aces = fullAces()))).actions.some((a) => a.kind === 'forget-record' && a.record === 'root-attributes'));
-    assert.ok(!planRemoval(applied((inv) => (inv.sandbox.root.aces = [...fullAces(), groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false, 0)]))).actions.some((a) => a.kind === 'remove-root-attributes'), 'never another ACE');
+    assert.ok(!planRemoval(applied((inv) => (inv.sandbox.root.aces = [...fullAces(), groupAce('Allow', RIGHTS.READ_AND_EXECUTE, false, 0)]))).actions.some((a) => a.kind === 'remove-root-attributes' && a.target === 'C:\\td-eval'), 'never another ACE');
     assert.match(blockers(planRemoval(applied((inv) => (inv.state!.rootAces = [{ ...rootRecord(), path: 'D:\\td-eval' }])))).join(), /recorded on D:\\td-eval, not on this run's sandbox root/);
     const old: Record<string, unknown> = { ...emptyState() };
     delete old.rootAces;
     assert.deepEqual(SetupStateSchema.parse(old).rootAces, []);
+  });
+});
+
+describe('R4b sandbox sessions: the root-attributes ACE on the work folder', () => {
+  /** The installation as it stands after Step 1D.2G: the root ACE applied, the work ACE not yet. */
+  const beforeWorkAce = (edit: (inv: Inventory) => void = () => {}) => applied((inv) => {
+    inv.sandbox.work.aces = fullAces();
+    inv.state!.rootAces = [rootRecord()];
+    edit(inv);
+  });
+
+  test('the current installation gets exactly one action: the same ACE on C:\\td-eval\\work (no account, group, folder or other ACL change)', () => {
+    const plan = planSetup(beforeWorkAce());
+    assert.equal(plan.blocked, false, JSON.stringify(blockers(plan)));
+    assert.deepEqual(plan.actions.map((a) => [a.kind, a.target, a.group, a.requiresElevation]), [['add-root-attributes', 'C:\\td-eval\\work', GROUP_SID, false]]);
+    assert.match(plan.actions[0]!.description, /only ReadAttributes and Synchronize \(0x100080\) on the folder C:\\td-eval\\work itself, without inheritance, so Claude Code and the MCP server can resolve the per-run workspaces/);
+  });
+
+  test('Verify requires it, recorded; an unrecorded one blocks the plan; an interrupted add is adopted only when exactly there', () => {
+    assert.deepEqual(failed(beforeWorkAce()), ['folder:work']);
+    assert.deepEqual(failed(applied((inv) => (inv.state!.rootAces = [rootRecord()]))), ['folder:work'], 'present but not recorded');
+    assert.match(blockers(planSetup(applied((inv) => (inv.state!.rootAces = [rootRecord()])))).join(), /C:\\td-eval\\work carries a root-attributes ACE .* that this script did not record/);
+    const interrupted = (edit: (inv: Inventory) => void) => beforeWorkAce((inv) => {
+      inv.state!.pending = pending('add-root-attributes', 'C:\\td-eval\\work');
+      edit(inv);
+    });
+    const adopted = planSetup(interrupted((inv) => inv.sandbox.work.aces.push(rootAttributesAce())));
+    assert.deepEqual([adopted.actions[0]!.kind, adopted.actions[0]!.resolution, adopted.actions[0]!.ace], ['resolve-pending', 'adopt', workRecord()]);
+    assert.equal(adopted.actions.length, 1);
+    assert.deepEqual(planSetup(interrupted(() => {})).actions.map((a) => [a.kind, a.resolution ?? null, a.target]), [['resolve-pending', 'discard', 'C:\\td-eval\\work'], ['add-root-attributes', null, 'C:\\td-eval\\work']]);
+    assert.match(blockers(planSetup(beforeWorkAce((inv) => (inv.state!.pending = pending('add-root-attributes', 'C:\\td-eval\\runtime'))))).join(), /pass the same -SandboxRoot/, 'never runtime');
   });
 });
 
@@ -1209,7 +1248,7 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
   }
   const REPO_ENTRIES = ['.git', 'node_modules', 'package.json', 'repo-a', 'repo-b', 'scripts', 'src'];
   const CONTENT_MARKER = 'TD-CRED-CONTENT-1d2f';
-  const KINDS_14 = ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes'];
+  const KINDS_15 = ['create-group', 'create-user', 'add-member', 'add-member', 'add-deny-ace', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'add-file-deny', 'create-folder', 'create-folder', 'create-folder', 'add-root-attributes', 'add-root-attributes'];
 
   test('plan, -WhatIf and refusals: no account, group, folder, file or ACL appears; arbitrary destinations are not accepted', async (t) => {
     const s = await sandbox(t);
@@ -1218,7 +1257,7 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
     assert.equal(plan.code, 0, plan.stderr);
     const parsed = JSON.parse(plan.stdout) as { sha256: string; actions: { kind: string; description: string }[]; blocked: boolean };
     assert.equal(parsed.blocked, false);
-    assert.deepEqual(parsed.actions.map((a) => a.kind), KINDS_14);
+    assert.deepEqual(parsed.actions.map((a) => a.kind), KINDS_15);
     const fileActions = (parsed.actions as Plan['actions']).filter((a) => a.kind === 'add-file-deny');
     assert.deepEqual(fileActions.map((a) => a.target), s.protectedFiles, 'exactly the listed files, in list order');
     assert.ok(fileActions.every((a) => /^[0-9a-f]{8}-[0-9a-f]{16}$/.test(a.fileId!)), 'each bound to its file identity');
@@ -1240,7 +1279,7 @@ describe('setup.ps1 on disposable folders (no account, group, ACL or real applic
 
     const whatIf = await s.run(['-Apply', '-WhatIf', '-PlanSha256', parsed.sha256]);
     assert.equal(whatIf.code, 0, whatIf.stderr);
-    assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, 14, 'every planned change is described');
+    assert.equal((whatIf.stdout.match(/What if:/g) ?? []).length, 15, 'every planned change is described');
 
     assert.equal(await s.sddl(), before, 'the repository, the folders next to it and the protected files keep byte-identical ACLs');
     assert.deepEqual((await readdir(s.tmp)).sort(), ['appdata', 'creds', 'parent'], 'no sandbox folder was created');
@@ -1778,6 +1817,13 @@ describe('setup.ps1 action functions on disposable paths (Windows PowerShell 5.1
     assert.ok(list(acesOf(get('runtime-acl-after-root'))).some((a) => a.startsWith(`${GUESTS}|Allow|`) && a.endsWith('|3|0|exp')), 'runtime keeps its own group read');
     assert.equal(get('root-test-folder-acl'), true, 'still protected, explicit ACEs only');
     assert.equal(get('rootAces-recorded'), 1);
+    // The work folder gets exactly the same ACE (recorded with its own path), removed exactly; runtime is refused.
+    assert.equal(get('add-root-attributes on work'), 'ok');
+    assert.deepEqual(list(acesOf(get('work-acl-with-attributes'))).filter((a) => a.startsWith(GUESTS)), [`${GUESTS}|Allow|${ROOT}|0|0|exp`]);
+    assert.equal(get('rootAces-with-work'), 2);
+    assert.match(String(get('add-root-attributes on runtime')), /Unexpected root-attributes folder/);
+    assert.equal(get('remove-root-attributes work'), 'ok');
+    assert.ok(!list(acesOf(get('work-acl-after-remove'))).some((a) => a.startsWith(GUESTS)));
     assert.match(String(get('add-root-attributes again')), /already has an ACE for the group; not changing it/);
     assert.match(String(get('add-root-attributes on an inheriting folder')), /no longer has its protected ACL/);
     assert.equal(get('inheriting-folder-untouched'), true);
@@ -1985,6 +2031,14 @@ Emit 'runtime-acl-after-root' (Aces (Join-Path $SandboxRoot 'runtime'))
 Emit 'work-acl-after-root' (Aces (Join-Path $SandboxRoot 'work'))
 Emit 'root-test-folder-acl' (Test-FolderAcl $SandboxRoot)
 Emit 'rootAces-recorded' @($State.rootAces).Count
+# --- the same ACE on the work folder (sandbox sessions); never on runtime or anywhere else ---
+Try-Run 'add-root-attributes on work' { Invoke-SetupAction (New-Act @{ kind = 'add-root-attributes'; target = (Join-Path $SandboxRoot 'work'); group = $GuestsSid; description = 'test'; requiresElevation = $false }) $State $null }
+Emit 'work-acl-with-attributes' (Aces (Join-Path $SandboxRoot 'work'))
+Emit 'rootAces-with-work' @($State.rootAces).Count
+Try-Run 'add-root-attributes on runtime' { Invoke-SetupAction (New-Act @{ kind = 'add-root-attributes'; target = (Join-Path $SandboxRoot 'runtime'); group = $GuestsSid; description = 'test'; requiresElevation = $false }) $State $null }
+$wrec = @($State.rootAces | Where-Object { $_.path -eq (Join-Path $SandboxRoot 'work') })[0]
+Try-Run 'remove-root-attributes work' { Invoke-RemovalAction (New-Act @{ kind = 'remove-root-attributes'; target = $wrec.path; ace = $wrec; description = 'test'; requiresElevation = $false }) $State }
+Emit 'work-acl-after-remove' (Aces (Join-Path $SandboxRoot 'work'))
 Try-Run 'add-root-attributes again' { Invoke-SetupAction (New-Act @{ kind = 'add-root-attributes'; target = $SandboxRoot; group = $GuestsSid; description = 'test'; requiresElevation = $false }) $State $null }
 $plainFolder = Join-Path $Root 'inheriting-root'
 New-Item -ItemType Directory -Path $plainFolder | Out-Null

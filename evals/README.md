@@ -297,7 +297,7 @@ The planned R4 boundary: the investigator's Claude Code process (with its tools 
 
 **Status: installed and validated once (2026-12-15, "Windows isolation validation" below); not wired into `live.ts`.** The history above describes how the installation got there.
 - One real `check --account` passed. That is one observation of the current configuration, not a guarantee against later drift.
-- Live R4 evaluation stays blocked until `live.ts` launches investigations through this sandbox.
+- Live R4 evaluation stays blocked until the sandbox session path ("Sandbox sessions" below) is deployed and `check --claude-init` has passed.
 - Since Step 1D.2E (Strategy B, approved in principle) the deny covers **only this repository** (`C:\GIT\test-detective`), not `C:\GIT`. The earlier `C:\GIT`-wide design would have propagated an ACE over about 261,700 items of unrelated repositories (2026-12-14). The narrower scope relies on the sibling-copy search below. Its `-Apply` still needs separate approval.
 - The evaluation account keeps ordinary user access to the other repositories under `C:\GIT`. Sensitive-looking files there that it could read make `-Verify` fail (below), so no investigator may launch until they are protected or moved.
 - **Security limitations (Step 1D.2F). The sandbox is not fully isolated:**
@@ -561,8 +561,46 @@ The inputs (pending record, both inventories, observed token) and the recomputed
 - OS-level write access to the sibling repositories under `C:\GIT` is unresolved (see "Security limitations" above).
 - The four privately listed credential files were verified structurally by `-Verify` (the exact deny ACE, effective for read and write), but the probe didn't attempt them.
 - The ground truth is public on GitHub, so the benchmark can't be fully blind.
-- `live.ts` is not connected to this sandbox; no investigator has run under the account.
+- No investigator has run under the account yet. `live.ts --sandbox` exists offline (see "Sandbox sessions" below) but is gated until the real-account checks pass.
 - The PASS is one completed observation. Later changes to ACLs, group membership, shadow copies or the runtime need `-Verify` and, where they affect enforcement, a new `check --account`.
+
+#### Low integrity (R4b lab, 2026-12-15)
+
+A disposable lab, run as the developer only, observed the integrity level from each process token:
+- A process started from a Low-labelled copy of Node got a Low token. So did its children and grandchildren, including ordinary Medium-labelled executables and Git Bash.
+- At Low, every write to Medium files and folders was denied: create, append, overwrite, rename, delete, mkdir, relabelling and adding an ACE. The same user at Medium could do all of these, so the integrity label, not the DACL, refused them.
+- Reads still succeeded, and writes to Low-labelled folders worked.
+- `claude.exe --version` and Git Bash over pipes worked at Low.
+- WMI process creation was denied.
+- At Low, the WMI process listing is filtered and shows no owners, so teardown can't count leftovers there. That is why it runs at Medium.
+
+Low integrity therefore closes the sibling-repository write gap without changing their ACLs. It limits writes only, and it is not a VM-grade boundary.
+
+#### Sandbox sessions (offline foundation; not deployed)
+
+`npm run eval -- live --scenario <id> --max-budget-usd <n> --sandbox` runs the investigator through the validated launcher:
+- **Process:** the SDK's `spawnClaudeCodeProcess` (`sandbox/claude-spawn.ts`) starts the runtime's `claude.exe` as the evaluation account, at Low integrity, in the kill-on-close job.
+- **Arguments:** the CLI's arguments (about 3,500 characters, which a logon launch can't take) go over stdin as a sealed launch spec, which stage2 checks.
+- **Gating:** nothing flows in either direction until stage2's identity (account, not the developer, Low integrity) is verified.
+- **MCP server:** the runtime's copy, run by the runtime's Node.
+- **Workspace:** created by the host under `C:\td-eval\work`. The group gets read and execute on that one workspace only, so the scenario inputs are read-only.
+- **Claude state:** Claude's config folder and TEMP are in the account's own `AppData\LocalLow\td-eval`. Before each session everything except the login (`.credentials.json`, `.claude.json`) is removed, and TEMP is fresh.
+- **Teardown:** after the session, `teardown.mjs` (Medium) ends every process of the account.
+- **Outcome:** `outcome.json` gains a `sandbox` part (identity, integrity, exit code, teardown, diagnostics). A launch, identity or trust failure is recorded as `harness_error` with the detail `sandbox: …`: infrastructure, not a finding about the investigation.
+- **Gate:** sessions are refused until `check --claude-init` has passed for exactly the runtime staged now. That check starts Claude Code in the sandbox, checks the account's subscription login and that the MCP server connected, and closes without ever sending a prompt.
+- **Scorer:** unchanged, and the scoring categories are unaffected.
+
+**Before the first real use** (each step needs approval):
+1. Apply the new root-attributes ACE on `C:\td-eval\work`.
+2. Restage the runtime: it now includes the Low-labelled `bin/node.exe`.
+3. Run a new `check --account`. It adds `token-integrity`, `integrity-low-write`, `integrity-medium-write` and the `C:\GIT` label scan (`parent-low-labels`; about five minutes, found no Low objects on 2026-12-15).
+4. Have the account sign in to Claude separately.
+5. Run `check --claude-init`.
+
+**Not verified:**
+- Claude Code under the account at Low: config writes, OAuth refresh, Git Bash, the MCP server.
+- That the SDK protocol survives the relay with a real CLI.
+- That `.claude.json` holds nothing that carries over between evaluations.
 
 ## Live adapter (2.5.2c)
 

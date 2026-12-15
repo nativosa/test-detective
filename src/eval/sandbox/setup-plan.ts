@@ -498,6 +498,9 @@ const sandboxFolders = (inv: Inventory): [PathInventory, boolean][] => [
   [inv.sandbox.work, false],
 ];
 
+/** The folders that carry a root-attributes ACE: the sandbox root and its work folder (never runtime). */
+const attributeFolders = (inv: Inventory): PathInventory[] => [inv.sandbox.root, inv.sandbox.work];
+
 /**
  * Reconciles an operation that was journaled as started but never confirmed (the run was
  * interrupted). Only exact identities are adopted: a principal whose description carries the
@@ -580,12 +583,13 @@ export function resolvePending(inv: Inventory, mode: Plan['mode']): { action: Ac
     case 'add-root-attributes': {
       const groupSid = state.group?.sid;
       if (!groupSid) return discard('no group was recorded, so no root-attributes ACE can have been added');
-      if (pending.target.toLowerCase() !== inv.config.root.toLowerCase()) return block(`The interrupted root-attributes ACE was for ${pending.target}; pass the same -SandboxRoot.`);
-      if (!inv.sandbox.root.exists || !inv.sandbox.root.aces.some((a) => isRootAttributesAce(a, groupSid))) return discard(`the exact root-attributes ACE is not on ${inv.config.root}`);
-      if (state.rootAces.some((r) => r.path.toLowerCase() === inv.config.root.toLowerCase())) return discard('the root-attributes ACE is already recorded');
-      const record: RootAceRecord = { path: inv.config.root, sid: groupSid, rights: ROOT_ATTRIBUTES, inheritance: 0, propagation: 0 };
+      const folder = attributeFolders(inv).find((f) => f.path.toLowerCase() === pending.target.toLowerCase());
+      if (!folder) return block(`The interrupted root-attributes ACE was for ${pending.target}; pass the same -SandboxRoot.`);
+      if (!folder.exists || !folder.aces.some((a) => isRootAttributesAce(a, groupSid))) return discard(`the exact root-attributes ACE is not on ${folder.path}`);
+      if (state.rootAces.some((r) => r.path.toLowerCase() === folder.path.toLowerCase())) return discard('the root-attributes ACE is already recorded');
+      const record: RootAceRecord = { path: folder.path, sid: groupSid, rights: ROOT_ATTRIBUTES, inheritance: 0, propagation: 0 };
       return {
-        action: { ...base, resolution: 'adopt', ace: record, description: `Record the root-attributes ACE for SID ${groupSid} on ${inv.config.root}, added by the interrupted run.` },
+        action: { ...base, resolution: 'adopt', ace: record, description: `Record the root-attributes ACE for SID ${groupSid} on ${folder.path}, added by the interrupted run.` },
         findings,
         state: { ...next, rootAces: [...next.rootAces, record] },
       };
@@ -1114,7 +1118,7 @@ export function planSetup(inv: Inventory): Plan {
     if (folder.exists) {
       if (!state?.folders.some((f) => f.toLowerCase() === folder.path.toLowerCase())) {
         findings.push({ level: 'blocker', topic: 'sandbox', message: `${folder.path} already exists and was not created by this script. Not taking it over.` });
-      } else if (!folderMatches(inv, folder, grantGroupRead, inv.group.sid, i === 0 ? 'allowed' : 'forbidden')) {
+      } else if (!folderMatches(inv, folder, grantGroupRead, inv.group.sid, attributeFolders(inv).includes(folder) ? 'allowed' : 'forbidden')) {
         findings.push({ level: 'blocker', topic: 'sandbox', message: `${folder.path} was created by this script but its ACL is no longer exactly the planned one; check it by hand or run -Remove.` });
       }
       return;
@@ -1128,23 +1132,30 @@ export function planSetup(inv: Inventory): Plan {
     });
   });
 
-  // The root-attributes ACE on the sandbox root (Step 1D.2G fix): exactly one, recorded, or planned.
-  const rootFolder = inv.sandbox.root;
-  const rootRecorded = state?.rootAces.find((r) => r.path.toLowerCase() === config.root.toLowerCase()) ?? null;
-  const rootAce = rootFolder.exists ? rootFolder.aces.find((a) => isRootAttributesAce(a, groupSid)) : undefined;
-  if (rootAce) {
-    if (rootRecorded && rootRecorded.sid === groupSid) findings.push({ level: 'info', topic: 'sandbox', message: `${config.root} carries the recorded root-attributes ACE for ${fq(config.group)}.` });
-    else findings.push({ level: 'blocker', topic: 'sandbox', message: `${config.root} carries a root-attributes ACE for ${fq(config.group)} that this script did not record; check it by hand.` });
-  } else if (rootRecorded) {
-    findings.push({ level: 'blocker', topic: 'sandbox', message: `The root-attributes ACE recorded for ${config.root} is gone; run -Remove to clear the record, then apply again.` });
-  } else {
-    actions.push({
-      kind: 'add-root-attributes',
-      target: config.root,
-      group: groupRef,
-      description: `Allow ${fq(config.group)} only ReadAttributes and Synchronize (0x100080) on the folder ${config.root} itself, without inheritance, so Node can resolve paths below it. No listing, reading, writing or deleting; ${config.root}\\runtime and ${config.root}\\work keep their ACLs.`,
-      requiresElevation: false,
-    });
+  // The root-attributes ACE on the sandbox root (Step 1D.2G fix) and on its work folder (sandbox
+  // sessions: Claude Code and the MCP server resolve their per-run workspace below it): exactly one
+  // each, recorded, or planned.
+  for (const folder of attributeFolders(inv)) {
+    const recorded = state?.rootAces.find((r) => r.path.toLowerCase() === folder.path.toLowerCase()) ?? null;
+    const ace = folder.exists ? folder.aces.find((a) => isRootAttributesAce(a, groupSid)) : undefined;
+    if (ace) {
+      if (recorded && recorded.sid === groupSid) findings.push({ level: 'info', topic: 'sandbox', message: `${folder.path} carries the recorded root-attributes ACE for ${fq(config.group)}.` });
+      else findings.push({ level: 'blocker', topic: 'sandbox', message: `${folder.path} carries a root-attributes ACE for ${fq(config.group)} that this script did not record; check it by hand.` });
+    } else if (recorded) {
+      findings.push({ level: 'blocker', topic: 'sandbox', message: `The root-attributes ACE recorded for ${folder.path} is gone; run -Remove to clear the record, then apply again.` });
+    } else {
+      const why =
+        folder === inv.sandbox.root
+          ? `so Node can resolve paths below it. No listing, reading, writing or deleting; ${config.root}\\runtime and ${config.root}\\work keep their ACLs.`
+          : 'so Claude Code and the MCP server can resolve the per-run workspaces below it. No listing, reading, writing or deleting; each workspace gets its own ACE from the evaluator, and the folder lists nothing to the group.';
+      actions.push({
+        kind: 'add-root-attributes',
+        target: folder.path,
+        group: groupRef,
+        description: `Allow ${fq(config.group)} only ReadAttributes and Synchronize (0x100080) on the folder ${folder.path} itself, without inheritance, ${why}`,
+        requiresElevation: false,
+      });
+    }
   }
 
   findings.push(...aclFindings(inv, id, denyPresent && groupSid !== null));
@@ -1210,9 +1221,9 @@ export function planRemoval(inv: Inventory): Plan {
 
   // The root-attributes ACE: removed only while exactly the recorded ACE is there, before the folders go.
   for (const record of state.rootAces) {
-    const root = inv.sandbox.root;
-    if (record.path.toLowerCase() !== root.path.toLowerCase()) {
-      findings.push({ level: 'blocker', topic: 'sandbox', message: `The root-attributes ACE is recorded on ${record.path}, not on this run's sandbox root ${root.path}; pass the same -SandboxRoot.` });
+    const root = attributeFolders(inv).find((f) => f.path.toLowerCase() === record.path.toLowerCase());
+    if (!root) {
+      findings.push({ level: 'blocker', topic: 'sandbox', message: `The root-attributes ACE is recorded on ${record.path}, not on this run's sandbox root ${inv.sandbox.root.path} or its work folder; pass the same -SandboxRoot.` });
       continue;
     }
     if (root.exists && root.aces.some((a) => isRootAttributesAce(a, record.sid))) {
@@ -1325,8 +1336,8 @@ export function verifySetup(inv: Inventory): VerifyReport {
   add('acl-scan', other.length === 0, other.length === 0 ? 'private roots private, no explicit allows or evaluation-owned items under the deny root, scan complete' : other.map((b) => b.message).join(' | '));
 
   for (const [folder, grant] of sandboxFolders(inv)) {
-    // The sandbox root must carry exactly the recorded root-attributes ACE; the others none.
-    const isRoot = folder === inv.sandbox.root;
+    // The sandbox root and the work folder must carry exactly the recorded root-attributes ACE; runtime none.
+    const isRoot = attributeFolders(inv).includes(folder);
     const recorded = !isRoot || (inv.state?.rootAces.some((r) => r.path.toLowerCase() === folder.path.toLowerCase() && r.sid === group.sid) ?? false);
     const ok = folderMatches(inv, folder, grant, group.sid, isRoot ? 'required' : 'forbidden') && recorded;
     add(`folder:${path.win32.basename(folder.path)}`, ok, `${folder.path}: ${folder.exists ? `${folder.protected ? 'protected' : 'inherits'}, ${folder.aces.length} ACEs, ${ok ? 'exactly as planned' : 'NOT as planned'}${isRoot ? (recorded ? '' : ' (root-attributes ACE not recorded)') : ''}` : 'missing'}`);

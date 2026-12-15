@@ -666,9 +666,13 @@ function Test-DenyAce($Record) {
   $false
 }
 
-# Whether the sandbox root carries exactly the recorded root-attributes Allow ACE (0x100080, no inheritance).
+# The only folders that may carry a root-attributes ACE: the sandbox root and its work folder.
+function Get-AttributeFolders { @($SandboxRoot, (Join-Path $SandboxRoot 'work')) }
+
+# Whether the recorded folder (sandbox root or work) carries exactly the recorded root-attributes Allow ACE (0x100080, no inheritance).
 function Test-RootAttributesAce($Record) {
-  $acl = (Get-Item -LiteralPath $SandboxRoot -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+  if ((Get-AttributeFolders) -notcontains $Record.path) { throw "Unexpected root-attributes folder $($Record.path)" }
+  $acl = (Get-Item -LiteralPath $Record.path -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
   foreach ($r in $acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
     if ("$($r.AccessControlType)" -eq 'Allow' -and $r.IdentityReference.Value -eq $Record.sid -and (ConvertTo-Rights ([int]$r.FileSystemRights)) -eq [uint32]$Record.rights -and [int]$r.InheritanceFlags -eq 0 -and [int]$r.PropagationFlags -eq 0) { return $true }
   }
@@ -702,8 +706,8 @@ function Resolve-Pending($Action, $State) {
       $State.denyAces += , ([ordered]@{ path = $DenyRoot; sid = $Action.ace.sid; rights = 0x1f01ff; inheritance = 3; propagation = 0 })
     }
     'add-root-attributes' {
-      if ($Action.target -ne $SandboxRoot -or $Action.ace.sid -ne $State.group.sid -or -not (Test-RootAttributesAce $Action.ace)) { throw 'The recorded root-attributes ACE is not on the sandbox root.' }
-      $State.rootAces += , ([ordered]@{ path = $SandboxRoot; sid = $Action.ace.sid; rights = 0x100080; inheritance = 0; propagation = 0 })
+      if ((Get-AttributeFolders) -notcontains $Action.target -or $Action.ace.path -ne $Action.target -or $Action.ace.sid -ne $State.group.sid -or -not (Test-RootAttributesAce $Action.ace)) { throw "The recorded root-attributes ACE is not on $($Action.target)." }
+      $State.rootAces += , ([ordered]@{ path = $Action.target; sid = $Action.ace.sid; rights = 0x100080; inheritance = 0; propagation = 0 })
     }
     'add-file-deny' {
       $id = Get-FileIdentity $Action.target
@@ -772,19 +776,21 @@ function Invoke-SetupAction($Action, $State, [string]$Nonce) {
       $State.fileDenies += , $record
     }
     'add-root-attributes' {
-      # Exactly one Allow ACE on the sandbox root itself: ReadAttributes + Synchronize, no inheritance
-      # (so runtime and work keep their ACLs), on a root that still has exactly its protected ACL.
-      if ($Action.target -ne $SandboxRoot) { throw "Unexpected root $($Action.target)" }
-      $item = Get-Item -LiteralPath $SandboxRoot -Force
-      if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "$SandboxRoot is not a plain folder." }
-      if (-not (Test-FolderAcl $SandboxRoot)) { throw "$SandboxRoot no longer has its protected ACL." }
+      # Exactly one Allow ACE on the folder itself (the sandbox root or its work folder):
+      # ReadAttributes + Synchronize, no inheritance (so nothing below changes), on a folder that
+      # still has exactly its protected ACL.
+      $target = $Action.target
+      if ((Get-AttributeFolders) -notcontains $target) { throw "Unexpected root-attributes folder $target" }
+      $item = Get-Item -LiteralPath $target -Force
+      if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "$target is not a plain folder." }
+      if (-not (Test-FolderAcl $target)) { throw "$target no longer has its protected ACL." }
       $sid = New-Object System.Security.Principal.SecurityIdentifier (Resolve-GroupSid $Action.group $State)
       $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
-      if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $sid.Value }).Count -gt 0) { throw "$SandboxRoot already has an ACE for the group; not changing it." }
+      if (@($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $sid.Value }).Count -gt 0) { throw "$target already has an ACE for the group; not changing it." }
       $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]0x100080, 'None', 'None', 'Allow')))
       $item.SetAccessControl($acl)
-      $record = [ordered]@{ path = $SandboxRoot; sid = $sid.Value; rights = 0x100080; inheritance = 0; propagation = 0 }
-      if (-not (Test-RootAttributesAce $record)) { throw "The root-attributes ACE is not on $SandboxRoot exactly as planned after applying it." }
+      $record = [ordered]@{ path = $target; sid = $sid.Value; rights = 0x100080; inheritance = 0; propagation = 0 }
+      if (-not (Test-RootAttributesAce $record)) { throw "The root-attributes ACE is not on $target exactly as planned after applying it." }
       $State.rootAces += , $record
     }
     'create-folder' {
@@ -830,9 +836,9 @@ function Invoke-RemovalAction($Action, $State) {
     }
     'remove-root-attributes' {
       $ace = $Action.ace
-      if ($ace.path -ne $SandboxRoot) { throw "Unexpected root $($ace.path)" }
+      if ((Get-AttributeFolders) -notcontains $ace.path) { throw "Unexpected root-attributes folder $($ace.path)" }
       if (-not @($State.rootAces | Where-Object { $_.path -eq $ace.path -and $_.sid -eq $ace.sid })) { throw 'The root-attributes ACE is not recorded.' }
-      $item = Get-Item -LiteralPath $SandboxRoot -Force
+      $item = Get-Item -LiteralPath $ace.path -Force
       $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
       $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $ace.sid), [System.Security.AccessControl.FileSystemRights][int]$ace.rights, 'None', 'None', 'Allow')
       $acl.RemoveAccessRuleSpecific($rule)
@@ -882,7 +888,7 @@ function Invoke-RemovalAction($Action, $State) {
           $State.fileDenies = @($State.fileDenies | Where-Object { -not ($_.path -ceq $Action.ace.path -and $_.sid -eq $Action.ace.sid) })
         }
         'root-attributes' {
-          if ((Test-Path -LiteralPath $SandboxRoot -PathType Container) -and (Test-RootAttributesAce $Action.ace)) { throw 'The recorded root-attributes ACE is still there.' }
+          if ((Test-Path -LiteralPath $Action.ace.path -PathType Container) -and (Test-RootAttributesAce $Action.ace)) { throw 'The recorded root-attributes ACE is still there.' }
           $State.rootAces = @($State.rootAces | Where-Object { -not ($_.path -eq $Action.ace.path -and $_.sid -eq $Action.ace.sid) })
         }
         'folder' { if (Test-Path -LiteralPath $Action.target) { throw "$($Action.target) still exists." }; $State.folders = @($State.folders | Where-Object { $_ -ne $Action.target }) }

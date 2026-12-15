@@ -41,6 +41,8 @@ export const tokenFile = (localAppData: string): string => path.win32.join(state
 /** The elevated shadow-copy inventories around a check (shadow-record.ts writes them), and the check's shadow record waiting for the second one. */
 export const shadowInventoryFile = (localAppData: string, phase: 'before' | 'after'): string => path.win32.join(stateDir(localAppData), `eval-vss-${phase}.json`);
 export const shadowPendingFile = (localAppData: string): string => path.win32.join(stateDir(localAppData), 'eval-shadow-pending.json');
+/** What `check --claude-init` verified (account, auth source, MCP server) for one staged runtime; sandbox live sessions require it. */
+export const readyFile = (localAppData: string): string => path.win32.join(stateDir(localAppData), 'eval-claude-ready.json');
 
 /**
  * The folder setup denies to the group: the repository itself (Strategy B, R4b Step 1D.2E), so

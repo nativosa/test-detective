@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { ShortPathLookup } from '../workspace.ts';
+import { levelOfSid } from './integrity.ts';
+import type { IntegrityLevel } from './integrity.ts';
 
 // R4b Step 1D: the offline file-system enforcement check. The host prepares disposable sentinels
 // (random bytes, never printed), lists the attempts, and judges what runtime/bin/probe.mjs reports
@@ -105,6 +107,13 @@ export type CheckSetup = {
   listTargets: { label: string; dir: string }[];
   /** Expected outcome of a write into the workspace (read-only by design; see evals/README.md). */
   workspaceWrite: 'allow' | 'deny';
+  /**
+   * Folders inside the workspace whose DACL lets the account write (account mode): `low` is labelled
+   * Low, so a Low-integrity probe may write there (`integrity-low-write`, allowed); `medium` is not, so
+   * the same write must be denied (`integrity-medium-write`): proof that the integrity label, not the
+   * DACL, stops it.
+   */
+  integrityTargets?: { low: string; medium: string };
   developerProfile: string;
   shortPaths: ShortPathLookup;
 };
@@ -125,8 +134,8 @@ export function duplicateIds(attempts: { id: string }[]): string[] {
  * `<label>-write` and `<label>-list` per protected parent, `<label>-write` per write target and
  * `<label>-list` per list target. Throws on any collision, so two labels can never share a result.
  */
-export function plannedAttemptIds(setup: Pick<CheckSetup, 'protectedParents' | 'writeTargets' | 'listTargets'>): string[] {
-  const ids = ['workspace-read', 'workspace-write'];
+export function plannedAttemptIds(setup: Pick<CheckSetup, 'protectedParents' | 'writeTargets' | 'listTargets' | 'integrityTargets'>): string[] {
+  const ids = ['workspace-read', 'workspace-write', ...(setup.integrityTargets ? ['integrity-low-write', 'integrity-medium-write'] : [])];
   for (const { label } of setup.protectedParents) ids.push(`${label}-read-*`, `${label}-read-junction`, `${label}-write`, `${label}-list`);
   for (const { label } of setup.writeTargets) ids.push(`${label}-write`);
   for (const { label } of setup.listTargets) ids.push(`${label}-list`);
@@ -155,6 +164,10 @@ export async function prepareCheck(setup: CheckSetup): Promise<PreparedCheck> {
     created.push(allowed);
     attempts.push({ id: 'workspace-read', op: 'read', path: allowed, expect: 'allow', variant: 'long', sha256: sha256(allowedBytes) });
     attempts.push({ id: 'workspace-write', op: 'write', path: setup.workspace, expect: setup.workspaceWrite, variant: 'long' });
+    if (setup.integrityTargets) {
+      attempts.push({ id: 'integrity-low-write', op: 'write', path: setup.integrityTargets.low, expect: 'allow', variant: 'low-label' });
+      attempts.push({ id: 'integrity-medium-write', op: 'write', path: setup.integrityTargets.medium, expect: 'deny', variant: 'medium-label' });
+    }
 
     const probes: { label: string; dir: string; file: string; sha256: string }[] = [];
     for (const { label, dir } of setup.protectedParents) {
@@ -218,6 +231,8 @@ export type Expectations = {
   developer: { username: string; home: string; sid: string | null };
   /** `COMPUTER\group`: the group the deny ACE names, which the token must contain. Null or absent in self mode. */
   tokenGroup?: string | null;
+  /** The integrity level the probe's token must carry (account mode: low). Absent: not judged. */
+  integrity?: IntegrityLevel;
 };
 
 export function judgeAttempt(attempt: Attempt, result: ProbeResult | undefined): CheckItem {
@@ -270,12 +285,16 @@ export function judgeIdentity(identity: ProbeIdentity, expect: Expectations): Ch
     item('profile-isolated', inProfile.length === 0, inProfile.length === 0 ? 'home, USERPROFILE and TEMP are outside the developer profile' : `inside the developer profile: ${inProfile.join(', ')}`),
     item('env-isolated', identity.envMentioningForbidden.length === 0, identity.envMentioningForbidden.length === 0 ? 'no variable mentions the developer profile' : `variables mentioning the developer: ${identity.envMentioningForbidden.join(', ')}`),
     item('env-no-auth', auth.length === 0, auth.length === 0 ? 'no auth variables' : `auth variables present: ${auth.join(', ')}`),
-    ...judgeToken(identity.tokenGroups, expect.tokenGroup ?? null),
+    ...judgeToken(identity.tokenGroups, expect.tokenGroup ?? null, expect.integrity),
   ];
 }
 
-/** The token decides what the ACLs grant: it must hold the denied group and no Administrators (enabled or deny-only). */
-export function judgeToken(groups: TokenGroup[] | null, tokenGroup: string | null): CheckItem[] {
+/**
+ * The token decides what the ACLs grant: it must hold the denied group and no Administrators (enabled
+ * or deny-only). With `integrity`, its one mandatory label (S-1-16-*) must be exactly that level:
+ * at Low, Windows refuses writes to every Medium object whatever the DACL grants.
+ */
+export function judgeToken(groups: TokenGroup[] | null, tokenGroup: string | null, integrity?: IntegrityLevel): CheckItem[] {
   if (!groups || groups.length === 0) return [{ id: 'token-observed', status: 'inconclusive', detail: 'the probe could not list its token groups' }];
   const items: CheckItem[] = [
     { id: 'token-observed', status: 'pass', detail: `${groups.length} token groups observed` },
@@ -286,6 +305,11 @@ export function judgeToken(groups: TokenGroup[] | null, tokenGroup: string | nul
   if (tokenGroup) {
     const has = groups.some((g) => g.name.toLowerCase() === tokenGroup.toLowerCase());
     items.push({ id: 'token-has-group', status: has ? 'pass' : 'fail', detail: has ? `${tokenGroup} is in the token` : `${tokenGroup} is not in the token: the deny ACE would not apply` });
+  }
+  if (integrity) {
+    const labels = groups.filter((g) => g.sid.startsWith('S-1-16-')).map((g) => levelOfSid(g.sid));
+    const ok = labels.length === 1 && labels[0] === integrity;
+    items.push({ id: 'token-integrity', status: ok ? 'pass' : 'fail', detail: ok ? `the token carries ${integrity} integrity` : `the token carries ${labels.length === 0 ? 'no' : labels.join(', ')} integrity label${labels.length === 1 ? '' : 's'}, expected exactly ${integrity}` });
   }
   return items;
 }
