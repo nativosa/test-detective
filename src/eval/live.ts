@@ -29,7 +29,7 @@ import type { RemovalOptions, ShortPathLookup, Workspace } from './workspace.ts'
 import { emptySessionLog, sandboxMcpServer, sandboxSpawner } from './sandbox/claude-spawn.ts';
 import { DEFAULT_SANDBOX, readyFile, REPO_ROOT as SANDBOX_REPO_ROOT, workDir } from './sandbox/config.ts';
 import type { SandboxConfig } from './sandbox/config.ts';
-import { hostFromEnv } from './sandbox/launcher.ts';
+import { hostFromEnv, sanitizeDiagnostic } from './sandbox/launcher.ts';
 import type { LaunchHost } from './sandbox/launcher.ts';
 import { writePrivateJson } from './sandbox/private-state.ts';
 import { developerSid } from './sandbox/run-check.ts';
@@ -410,6 +410,38 @@ export type ClaudeInitReport = {
   sandbox: SandboxOutcome;
 };
 
+/** How long check --claude-init waits for the MCP server to leave `pending`, and how often it asks. */
+export const MCP_READY = { deadlineMs: 30_000, pollMs: 250 } as const;
+
+/**
+ * Waits for the test-detective MCP server to settle. Servers given through the SDK's mcpServers start
+ * as `pending` and are dialed after `initialize` is answered (Claude Code 2.1.302: a no-account,
+ * no-prompt probe read `pending` right after initializationResult() and `connected` about 330 ms
+ * later), so a single read can be early. Stops on `connected` or any other definitive status (with
+ * the server's error, sanitized), or when the signal is aborted; still `pending` at the deadline fails.
+ * Only status requests are sent, never a prompt.
+ */
+export async function waitForMcpServer(
+  handle: Pick<ReturnType<InitQuery>, 'mcpServerStatus'>,
+  limits: { deadlineMs: number; pollMs: number } = MCP_READY,
+  signal?: AbortSignal,
+): Promise<{ status: string; problem: string | null }> {
+  const started = Date.now();
+  let reads = 0;
+  for (;;) {
+    const entry = (await handle.mcpServerStatus()).find((s) => s.name === MCP_SERVER);
+    reads++;
+    const status = entry?.status ?? 'absent';
+    if (status === 'connected') return { status, problem: null };
+    if (status !== 'pending') return { status, problem: `the ${MCP_SERVER} MCP server is ${status}${entry?.error ? `: ${sanitizeDiagnostic(entry.error)}` : ''}` };
+    const elapsed = Date.now() - started;
+    if (elapsed >= limits.deadlineMs || signal?.aborted) {
+      return { status, problem: `the ${MCP_SERVER} MCP server is still pending after ${(elapsed / 1000).toFixed(1)} s (${reads} status reads)` };
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(limits.pollMs, limits.deadlineMs - elapsed)));
+  }
+}
+
 /**
  * The no-inference initialization test. Never sends a prompt: the prompt stream stays open and empty
  * until close(). On success it records the readiness for the staged runtime, which opens the gate
@@ -419,7 +451,7 @@ export async function claudeInitCheck(
   config: SandboxConfig,
   host: LaunchHost,
   query: InitQuery,
-  seams: SessionSeams & { timeoutMs?: number; writeReady?: (ready: SandboxReady) => Promise<void>; env?: Record<string, string | undefined> } = {},
+  seams: SessionSeams & { timeoutMs?: number; mcpReady?: { deadlineMs: number; pollMs: number }; writeReady?: (ready: SandboxReady) => Promise<void>; env?: Record<string, string | undefined> } = {},
 ): Promise<ClaudeInitReport> {
   // The readiness record is what this check produces, so it is not required here.
   const { release, runtimeManifestSha256 } = await prepareSandboxSession(config, host, seams, false);
@@ -458,9 +490,11 @@ export async function claudeInitCheck(
         claudeVersion = init.claude_code_version ?? null;
         const verdict = checkSessionAuth(auth, 'subscription');
         if (!verdict.ok) problems.push(verdict.reason);
-        const status = (await Promise.race([handle.mcpServerStatus(), timeout])).find((s) => s.name === MCP_SERVER);
-        mcpServer = status?.status ?? 'absent';
-        if (mcpServer !== 'connected') problems.push(`the ${MCP_SERVER} MCP server is ${mcpServer}`);
+        const waiting = waitForMcpServer(handle, seams.mcpReady ?? MCP_READY, controller.signal);
+        waiting.catch(() => {}); // the overall timeout may win the race; the loop then ends on abort or close
+        const ready = await Promise.race([waiting, timeout]);
+        mcpServer = ready.status;
+        if (ready.problem) problems.push(ready.problem);
       } catch (error) {
         problems.push(`initialization failed: ${message(error)}`);
       } finally {

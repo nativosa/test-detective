@@ -196,7 +196,9 @@ describe('the gate (readiness record) and session preconditions', () => {
 });
 
 describe('check --claude-init (fake SDK query, fake launcher): no prompt, readiness recorded only on success', () => {
-  const run = async (t: TestContext, init: { account: Record<string, unknown>; mcp: McpServerStatus['status']; identity?: unknown }) => {
+  /** `mcp`: one status for every read, a sequence (the last one repeats), or a function per read (1-based). */
+  type McpScript = McpServerStatus['status'] | Partial<McpServerStatus>[] | ((read: number) => Promise<McpServerStatus[]>);
+  const run = async (t: TestContext, init: { account: Record<string, unknown>; mcp: McpScript; identity?: unknown; timeoutMs?: number }) => {
     const local = await tempDir(t, 'td-init-');
     // A disposable sandbox root: the launch's working directory must be inside it.
     const root = await tempDir(t, 'td-init-root-');
@@ -207,31 +209,47 @@ describe('check --claude-init (fake SDK query, fake launcher): no prompt, readin
     const written: SandboxReady[] = [];
     let promptYielded = false;
     let promptPending = true;
-    const query = ({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
+    let statusReads = 0;
+    let teardowns = 0;
+    let options: Options | null = null;
+    let workspaceFiles: string[] = [];
+    const statusFor = async (read: number): Promise<McpServerStatus[]> => {
+      if (typeof init.mcp === 'function') return init.mcp(read);
+      if (typeof init.mcp === 'string') return [{ name: 'test-detective', status: init.mcp } as McpServerStatus];
+      return [{ name: 'test-detective', ...init.mcp[Math.min(read, init.mcp.length) - 1] } as McpServerStatus];
+    };
+    const query = ({ prompt, options: o }: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
+      options = o;
       // The SDK would start Claude Code here: through the sandbox spawner.
-      options.spawnClaudeCodeProcess!({ command: 'claude', args: sdkArgs(options.cwd!, config), cwd: options.cwd, env: options.env ?? {}, signal: new AbortController().signal });
+      o.spawnClaudeCodeProcess!({ command: 'claude', args: sdkArgs(o.cwd!, config), cwd: o.cwd, env: o.env ?? {}, signal: new AbortController().signal });
       child.identify(init.identity ?? IDENTITY);
+      void readdir(o.cwd!, { recursive: true, withFileTypes: true }).then((entries) => (workspaceFiles = entries.filter((e) => e.isFile()).map((e) => path.relative(o.cwd!, path.join(e.parentPath, e.name)).replaceAll('\\', '/'))));
       void (async () => {
         for await (const _ of prompt) promptYielded = true;
         promptPending = false;
       })();
       return {
         initializationResult: async () => ({ account: init.account, claude_code_version: '2.1.302' }),
-        mcpServerStatus: async () => [{ name: 'test-detective', status: init.mcp } as McpServerStatus],
+        mcpServerStatus: () => statusFor(++statusReads),
         close: () => child.exit(0),
       };
     };
-    const seams: SessionSeams & { writeReady: (r: SandboxReady) => Promise<void>; env: Record<string, string> } = {
+    const seams: SessionSeams & { writeReady: (r: SandboxReady) => Promise<void>; env: Record<string, string>; mcpReady: { deadlineMs: number; pollMs: number }; timeoutMs?: number } = {
       verifyRuntime: async () => ({ trusted: MANIFEST, problems: [] }),
       workRoot: work,
       grant: async () => {},
-      teardown: async () => ({ report: { selected: 0, killed: 0, remaining: 0 }, problem: null, diagnostics: [] }),
+      teardown: async () => {
+        teardowns++;
+        return { report: { selected: 0, killed: 0, remaining: 0 }, problem: null, diagnostics: [] };
+      },
       spawn,
       writeReady: async (r) => void written.push(r),
       env: {},
+      mcpReady: { deadlineMs: 300, pollMs: 10 },
+      ...(init.timeoutMs ? { timeoutMs: init.timeoutMs } : {}),
     };
     const report = await claudeInitCheck(config, host(local), query, seams);
-    return { report, written, promptYielded, promptPending, work };
+    return { report, written, promptYielded, promptPending, work, statusReads: () => statusReads, teardowns, options: options as Options | null, workspaceFiles };
   };
   const SUBSCRIPTION = { apiProvider: 'firstParty', subscriptionType: 'Claude Max' };
 
@@ -259,6 +277,96 @@ describe('check --claude-init (fake SDK query, fake launcher): no prompt, readin
       assert.match(r.report.problems.join(' | '), message);
       assert.equal(r.written.length, 0);
     }
+  });
+
+  // MCP readiness: servers from --mcp-config start `pending` and are dialed after initialize is answered.
+  const assertUnchangedSandbox = (r: Awaited<ReturnType<typeof run>>) => {
+    assert.equal(r.promptYielded, false, 'no user message was ever sent');
+    assert.equal(r.report.sandbox.identity?.integrity, 'low');
+    assert.equal(r.teardowns, 1, 'teardown ran once');
+    assert.deepEqual(r.report.sandbox.teardown, { remaining: 0, killed: 0 });
+    assert.equal(r.report.sandbox.teardownProblem, null);
+    assert.equal(r.report.sandbox.launched, true);
+  };
+
+  test('pending, then connected: ready; only status reads, no prompt; identity, teardown and sandbox report unchanged', async (t) => {
+    const r = await run(t, { account: SUBSCRIPTION, mcp: [{ status: 'pending' }, { status: 'pending' }, { status: 'connected' }] });
+    assert.deepEqual(r.report.problems, []);
+    assert.equal(r.report.ok, true);
+    assert.equal(r.report.mcpServer, 'connected');
+    assert.equal(r.statusReads(), 3, 'polling stopped at connected');
+    assert.equal(r.written.length, 1);
+    assert.equal(r.written[0]!.mcpServer, 'connected');
+    assertUnchangedSandbox(r);
+  });
+
+  test('pending, then failed (the MCP process exited early): stops at once with the sanitized server error; nothing written', async (t) => {
+    const r = await run(t, { account: SUBSCRIPTION, mcp: [{ status: 'pending' }, { status: 'failed', error: 'MCP error -32000: Connection closed token=abc123' }, { status: 'connected' }] });
+    assert.equal(r.report.ok, false);
+    assert.equal(r.report.mcpServer, 'failed');
+    assert.equal(r.statusReads(), 2, 'a failed status is final; no further reads');
+    const problems = r.report.problems.join(' | ');
+    assert.match(problems, /MCP server is failed: MCP error -32000: Connection closed token=\[redacted\]/);
+    assert.doesNotMatch(problems, /abc123/);
+    assert.equal(r.written.length, 0);
+    assertUnchangedSandbox(r);
+  });
+
+  test('needs-auth, disabled or absent are final too', async (t) => {
+    for (const [mcp, message] of [
+      ['needs-auth', /MCP server is needs-auth/],
+      ['disabled', /MCP server is disabled/],
+      [async () => [], /MCP server is absent/],
+    ] as const) {
+      const r = await run(t, { account: SUBSCRIPTION, mcp });
+      assert.equal(r.report.ok, false);
+      assert.match(r.report.problems.join(' | '), message);
+      assert.equal(r.statusReads(), 1);
+      assert.equal(r.written.length, 0);
+    }
+  });
+
+  test('still pending at the deadline: fails closed with the elapsed time and read count; nothing written; teardown runs', async (t) => {
+    const r = await run(t, { account: SUBSCRIPTION, mcp: 'pending' });
+    assert.equal(r.report.ok, false);
+    assert.equal(r.report.mcpServer, 'pending');
+    assert.match(r.report.problems.join(' | '), /MCP server is still pending after \d+\.\d s \(\d+ status reads\)/);
+    assert.ok(r.statusReads() > 2, 'it polled');
+    assert.equal(r.written.length, 0);
+    assertUnchangedSandbox(r);
+  });
+
+  test('the overall initialization timeout ends a hanging status read; the poll stops after close', async (t) => {
+    const r = await run(t, { account: SUBSCRIPTION, mcp: () => new Promise(() => {}), timeoutMs: 100 });
+    assert.equal(r.report.ok, false);
+    assert.match(r.report.problems.join(' | '), /initialization failed: no initialization within 0.1s/);
+    assert.equal(r.written.length, 0);
+    const reads = r.statusReads();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(r.statusReads(), reads, 'no reads after the check ended');
+    assertUnchangedSandbox(r);
+  });
+
+  test('Claude Code exits while MCP is pending (status request rejected): initialization failed, nothing written', async (t) => {
+    const r = await run(t, { account: SUBSCRIPTION, mcp: async (read) => (read < 2 ? [{ name: 'test-detective', status: 'pending' } as McpServerStatus] : Promise.reject(new Error('ProcessTransport is not ready for writing'))) });
+    assert.equal(r.report.ok, false);
+    assert.match(r.report.problems.join(' | '), /initialization failed: ProcessTransport is not ready/);
+    assert.equal(r.written.length, 0);
+    assertUnchangedSandbox(r);
+  });
+
+  test('an untrusted workspace needs no trust: tool approval, dontAsk, strict MCP config and denies come from the SDK options; the workspace holds only the approved config files', async (t) => {
+    const r = await run(t, { account: SUBSCRIPTION, mcp: [{ status: 'pending' }, { status: 'connected' }] });
+    assert.equal(r.report.ok, true);
+    const o = r.options!;
+    assert.equal(o.permissionMode, 'dontAsk');
+    assert.equal(o.strictMcpConfig, true);
+    assert.deepEqual(o.settingSources, ['project']);
+    for (const tool of ['mcp__test-detective__list_test_failures', 'mcp__test-detective__get_failure_details', 'mcp__test-detective__get_trace_summary']) {
+      assert.ok(o.allowedTools?.includes(tool), `${tool} is allowed by the SDK option, not only by project settings`);
+    }
+    assert.ok(((o.settings as { permissions?: { deny?: string[] } } | undefined)?.permissions?.deny ?? []).length > 0, 'deny rules travel in the SDK settings');
+    assert.deepEqual([...r.workspaceFiles].sort(), ['.claude/settings.json', '.claude/skills/investigate-failure/SKILL.md']);
   });
 });
 
