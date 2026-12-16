@@ -37,7 +37,7 @@ import type { FakeRunOptions } from './helpers.ts';
 // fixes one must update the case and the README table, not be blocked by it. Cases marked `fixedIn`
 // were limitations under an earlier scorer; `fixedIn.before` keeps the behavior pinned then.
 
-const RECORDED_UNDER = 12;
+const RECORDED_UNDER = 13;
 
 type Classification = ModelInvestigation['classification'];
 type Level = ModelInvestigation['confidence']['level'];

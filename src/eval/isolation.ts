@@ -17,7 +17,7 @@ import type { LeakMarkers, Workspace } from './workspace.ts';
 //   paths outside the workspace. A clean audit means nothing was SEEN, not that nothing leaked.
 
 export const MCP_ENTRY = ['src', 'mcp', 'main.ts'] as const;
-const REPO_ROOT_ENV = 'TEST_DETECTIVE_REPO_ROOT';
+export const REPO_ROOT_ENV = 'TEST_DETECTIVE_REPO_ROOT';
 
 export type IsolationContext = {
   repoRoot: string;

@@ -617,7 +617,7 @@ The first `check --account` at Low (runtime `b824f9a9…`), finalized: **INCONCL
 - **Teardown:** after the session, `teardown.mjs` (Medium) ends every process of the account.
 - **Outcome:** `outcome.json` gains a `sandbox` part (identity, integrity, exit code, teardown, diagnostics). A launch, identity or trust failure is recorded as `harness_error` with the detail `sandbox: …`: infrastructure, not a finding about the investigation.
 - **Gate:** sessions are refused until `check --claude-init` has passed for exactly the runtime staged now. That check starts Claude Code in the sandbox, checks the account's subscription login and that the MCP server connected, and closes without ever sending a prompt. MCP servers passed through the SDK start as `pending` and are dialed after `initialize` is answered: the first real run (2026-12-16) read `pending` once and failed, and a no-account, no-prompt probe of Claude Code 2.1.302 saw `pending` right after initialization and `connected` about 330 ms later. The check therefore polls `mcpServerStatus()` (status requests only, every 250 ms, at most 30 s; `MCP_READY` in `live.ts`). It stops at `connected` or a definitive status (`failed` with the server's sanitized error, `needs-auth`, `disabled`, absent), and still `pending` at the deadline fails. The Claude Code warning that `permissions.allow` entries from `.claude/settings.json` are ignored in an untrusted workspace is expected. Those three MCP tools are also allowed through the SDK's `allowedTools`, the deny rules travel in the SDK settings, and MCP servers from `--mcp-config` don't depend on project trust, so workspaces are never marked trusted.
-- **Scorer:** unchanged, and the scoring categories are unaffected.
+- **Scorer:** since v13 the setup check accepts the sandbox's MCP relocation, and only that ("Scorer version 13"). Under v12 the first live sandbox run (S02, 2026-12-16) was `invalid_setup` for exactly this reason.
 
 **Before the first real use** (each step needs approval):
 1. Apply the new root-attributes ACE on `C:\td-eval\work`.
@@ -962,6 +962,32 @@ Only an endorsed criterion counts for its role (v10's corrective/supporting rule
 **Remaining limitations.** An inline " - " or "→" separator without a line break is no boundary, so "Don't mock it - add retries: 2" is still negated and accepted (S13-E19). Truth-regex gaps stay: "adding retries", "sleeps", and S13's lookbehind hiding "Do not forget to increase the timeout." (S13-E11). Quoted advice that the report rejects stays ambiguous (review). Severity `"fail"` items still split sentences after collapsing whitespace, so a negator on the previous line turns a plain statement into review instead of fail (never into a pass); R3d leaves them unchanged.
 
 **Verified offline only** (no live v12 evaluation has run). Before any R1 expectation changed, the unchanged suite under v12 failed only the version pin (805 tests). On copies of the 14 saved live evaluations scored by v11 (a `git archive` of `75af6a5`) and v12 (this tree) against the truths the runs recorded (`a437bb4`'s `evals/scenarios`, every hash checked, S13 at `87577f61`), every score file is byte-identical apart from `scorerVersion`: none of those sessions has a review-severity forbidden match. The real saved runs, scores and snapshots were not touched.
+
+### Scorer version 13 (R4b: the sandbox MCP relocation in setup validation)
+
+**Problem.** The setup check allowed only `cwd`, `mcpServers.test-detective.env` and `settings.permissions.deny` to differ from `npm run investigate`. A sandbox session deliberately runs the runtime's copy of the MCP server with the runtime's Low-labelled Node (the evaluation account can't read the repository), so `mcpServers.test-detective.command` and `.args` differ too. The first live sandbox run (`live-S02-20261216T150016Z`) was therefore `invalid_setup`, although the session itself was sound.
+
+**Rule (`optionDifferenceProblem` in `score.ts`; setup validation only).**
+- `command` and `args` may differ only when the run has a `sandbox` record. The record must show the default account (`td-eval`), launched, no failure, and identity `td-eval` at Low.
+- The recorded session MCP config (`preflight.session.mcpServers`) must be exactly one server: `test-detective`, `stdio`, `sandboxMcpRelocation()`, env `TEST_DETECTIVE_REPO_ROOT` = the workspace root.
+- The evaluation `command` must be exactly `C:\td-eval\runtime\bin\node.exe`.
+- The evaluation `args` must be exactly `C:\td-eval\runtime\app\src\mcp\main.ts --enable-trace-summary`. The baseline `args` must be the repo's `...\src\mcp\main.ts` with the same flag.
+- The runtime root comes from `DEFAULT_SANDBOX`, never from the run. A test pins that `sandboxMcpServer` (what the spawner starts) and the scorer's relocation are identical.
+- The `env` difference, allowed for every run before, must now be exactly `TEST_DETECTIVE_REPO_ROOT` = the run's workspace root.
+- Anything else (another executable or runtime, extra or changed arguments, an extra or missing server, a tampered or unverified sandbox record, no sandbox record) stays `invalid_setup`, with the reason in the problem.
+- Every diagnostic check, the categories and acceptance are those of v12.
+
+**Limitation.** The scorer is pure, so it can't re-verify the staged runtime. It relies on the recorded `runtimeManifestSha256`, which `live.ts` checked against the repository and the readiness record before launch (`prepareSandboxSession`).
+
+**Verified offline.** A parity run on copies of the 15 saved live evaluations compared v12 (a `git archive` of `c15b263`) with v13 (this tree), against the current truths. 14 are byte-identical apart from `scorerVersion`. S13 stays `invalid_setup` under both because its truth changed after the run. Only the sandbox S02 run changes: `invalid_setup` → `scored`. The R1 corpus passes unchanged under v13.
+
+**Derived rescore of the sandbox S02 run.** The saved run keeps its v12 score. A copy, outside the repository, was rescored with `score --rescore`, which archived the v12 score in the copy: `%LOCALAPPDATA%\td-eval-derived\live-S02-20261216T150016Z.rescore-v13`. Result:
+- `scored`, Test-code defect, exact, High confidence, accepted automatically;
+- root cause 3/3 criteria, required evidence 3/3 verified, every citation verified, an acceptable fix;
+- audit clean, no review pending;
+- trace not obtained (the Skill skipped it as unnecessary; `trace_consistency` not applicable).
+
+One session, not a reliability estimate.
 
 ### Stage 3.5 live runs
 

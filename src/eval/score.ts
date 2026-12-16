@@ -1,16 +1,18 @@
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod';
-import { MCP_DETAILS, MCP_LIST, MCP_TRACE, SKILL_NAME, SKILL_TOOL } from '../agent/config.ts';
+import { MCP_DETAILS, MCP_LIST, MCP_SERVER, MCP_TRACE, SKILL_NAME, SKILL_TOOL, TRACE_SUMMARY_FLAG } from '../agent/config.ts';
 import { CLASSIFICATIONS, InvestigationResult, ModelReport, RUN_STATUSES } from '../agent/result.ts';
 import type { ModelInvestigation, RunStatus } from '../agent/result.ts';
 import { FailureDetailsOutput, ListFailuresOutput } from '../mcp/report.ts';
 import { TraceSummaryOutput } from '../mcp/trace-summary.ts';
-import { auditTranscript, resolveFrom } from './isolation.ts';
+import { auditTranscript, MCP_ENTRY, REPO_ROOT_ENV, resolveFrom } from './isolation.ts';
 import { collapseWhitespace, endorsement, evaluatePolarity, POLARITY_LIMITS } from './polarity.ts';
 import type { Endorsement, PolarityMatch, PolarityResult } from './polarity.ts';
 import type { Finding } from './isolation.ts';
 import type { RunOutcome } from './runs.ts';
+import { DEFAULT_SANDBOX, runtimeDir } from './sandbox/config.ts';
 import { CONFIDENCE_LEVELS } from './truth.ts';
 import type { GroundTruth, TraceObservation } from './truth.ts';
 import { CONFIG_FILES, isInside } from './workspace.ts';
@@ -85,7 +87,12 @@ import type { LeakMarkers } from './workspace.ts';
 //    reading, and the pattern is also searched from every break. A match is negated only when every
 //    reading that found it negates it, so no review trigger of 11 is ever lost. Cross-field matching,
 //    severity "fail", item ids, tags and every detail of a field without line breaks are those of 11.
-export const SCORER_VERSION = 12;
+// 13: setup validation only (R4b). A sandbox session's MCP server command and args may differ from the
+//    baseline, but only as the exact relocation to the default sandbox runtime (its Node and its copy
+//    of src/mcp/main.ts, same flag), with a sandbox record of the expected account, launched at Low
+//    integrity without a failure, and a recorded session MCP config of exactly that one server. The
+//    MCP env difference must be exactly the workspace root. Every diagnostic check is that of 12.
+export const SCORER_VERSION = 13;
 
 export const CATEGORIES = [
   'scored',
@@ -142,6 +149,50 @@ export const EVIDENCE_TAGS = ['verified', 'unresolved', 'unsupported', 'confirme
 
 /** Option paths the evaluation may change relative to `npm run investigate` (see isolation.ts). */
 export const ALLOWED_OPTION_DIFFERENCES = ['cwd', 'mcpServers.test-detective.env', 'settings.permissions.deny'];
+/** Changed only by a verified sandbox session, and only to sandboxMcpRelocation() (sandbox/claude-spawn.ts sandboxMcpServer). */
+export const SANDBOX_OPTION_DIFFERENCES = [`mcpServers.${MCP_SERVER}.command`, `mcpServers.${MCP_SERVER}.args`];
+
+/** The MCP server a sandbox session runs instead of the repo's: the default runtime's Node and its copy of main.ts. */
+export function sandboxMcpRelocation(): { command: string; args: string[] } {
+  const runtime = runtimeDir(DEFAULT_SANDBOX);
+  return { command: path.win32.join(runtime, 'bin', 'node.exe'), args: [path.win32.join(runtime, 'app', ...MCP_ENTRY), TRACE_SUMMARY_FLAG] };
+}
+
+/** Why the run's sandbox record can't vouch for the MCP relocation; [] = it can. */
+function sandboxRecordProblems(outcome: RunOutcome): string[] {
+  const s = outcome.sandbox;
+  if (!s) return ['the run has no sandbox record'];
+  const out: string[] = [];
+  if (s.account !== DEFAULT_SANDBOX.account) out.push(`the sandbox account is ${s.account}, not ${DEFAULT_SANDBOX.account}`);
+  if (!s.launched || s.failure !== null) out.push('the sandbox session was not launched cleanly');
+  if (s.identity?.username !== DEFAULT_SANDBOX.account || s.identity.integrity !== 'low') out.push('the sandbox identity is not the evaluation account at Low integrity');
+  const servers = (outcome.preflight.session as { mcpServers?: unknown } | null)?.mcpServers;
+  const expected = { [MCP_SERVER]: { type: 'stdio', ...sandboxMcpRelocation(), env: { [REPO_ROOT_ENV]: outcome.workspace?.root } } };
+  if (!isDeepStrictEqual(servers, expected)) out.push("the recorded session MCP config is not exactly the runtime's server");
+  return out;
+}
+
+/** Null when this recorded option difference is an allowed evaluation change, else the setup problem. */
+function optionDifferenceProblem(d: { path: string; baseline?: unknown; evaluation?: unknown }, outcome: RunOutcome): string | null {
+  const problem = (why?: string) => `session option ${d.path} differs from the baseline beyond the allowed evaluation changes${why ? ` (${why})` : ''}`;
+  if (d.path === `mcpServers.${MCP_SERVER}.env`) {
+    return d.baseline === undefined && isDeepStrictEqual(d.evaluation, { [REPO_ROOT_ENV]: outcome.workspace?.root }) ? null : problem(`only ${REPO_ROOT_ENV} = the workspace root is allowed`);
+  }
+  if (ALLOWED_OPTION_DIFFERENCES.includes(d.path)) return null;
+  if (!SANDBOX_OPTION_DIFFERENCES.includes(d.path) || !outcome.sandbox) return problem();
+  const record = sandboxRecordProblems(outcome);
+  if (record.length > 0) return problem(record.join('; '));
+  const target = sandboxMcpRelocation();
+  const relocated = d.path.endsWith('.command')
+    ? typeof d.baseline === 'string' && d.baseline !== '' && d.evaluation === target.command
+    : Array.isArray(d.baseline) &&
+      d.baseline.length === target.args.length &&
+      typeof d.baseline[0] === 'string' &&
+      d.baseline[0].toLowerCase().endsWith(`\\${MCP_ENTRY.join('\\')}`) &&
+      isDeepStrictEqual(d.baseline.slice(1), target.args.slice(1)) &&
+      isDeepStrictEqual(d.evaluation, target.args);
+  return relocated ? null : problem("not the sandbox runtime's MCP server");
+}
 
 /** `tag` is a stable machine-readable kind for aggregation; details are for people. */
 const Item = z.strictObject({ id: z.string(), status: z.enum(CHECK_STATUSES), detail: z.string(), tag: z.string().optional() });
@@ -299,7 +350,8 @@ export function scoreEvaluation(input: ScoreInput): ScoreRecord {
   }
   if (outcome?.workspace && !outcome.workspace.auditBefore.ok) problems.push(`workspace audit failed before the session: ${outcome.workspace.auditBefore.problems.join('; ')}`);
   for (const d of outcome?.configDifferences?.options ?? []) {
-    if (!ALLOWED_OPTION_DIFFERENCES.includes(d.path)) problems.push(`session option ${d.path} differs from the baseline beyond the allowed evaluation changes`);
+    const problem = optionDifferenceProblem(d, outcome!);
+    if (problem) problems.push(problem);
   }
 
   const transcript = input.transcript.state === 'ok' ? input.transcript.value : null;

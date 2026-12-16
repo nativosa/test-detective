@@ -449,6 +449,9 @@ describe('eval live --sandbox (fake SDK stream through the sandbox spawner)', ()
     assert.equal(session.mcpServers['test-detective']!.args[0], path.join(path.dirname(s.work), 'runtime', 'app', 'src', 'mcp', 'main.ts'), 'the runtime copy, never the repo');
     assert.ok(outcome.configDifferences!.environment.some((e) => e.id === 'sandbox-process'));
     assert.ok(r.score, r.scoreError ?? '');
+    // The scorer accepts only the default runtime's MCP server; this disposable root is another runtime.
+    assert.equal(r.score.category, 'invalid_setup');
+    assert.match(r.score.setup.problems.join(' | '), /mcpServers\.test-detective\.command differs .*recorded session MCP config is not exactly the runtime's server/);
     assert.equal(existsSync(path.join(s.local, 'test-detective', 'sandbox.lock')), false, 'the lock was released');
   });
 

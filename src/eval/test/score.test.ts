@@ -11,7 +11,9 @@ import { aggregate } from '../report.ts';
 import { OUTCOME_FILE, RESULT_FILE, RunOutcome, SCORE_FILE, SCORE_HISTORY_DIR, ScoreConflictError, scoreRun, snapshotInfo, TRANSCRIPT_FILE } from '../runs.ts';
 import { evaluatePolarity, POLARITY_LIMITS } from '../polarity.ts';
 import { SCENARIOS_DIR } from '../scenarios.ts';
-import { CHECK_IDS, SCORER_VERSION, ScoreRecord, scoreEvaluation } from '../score.ts';
+import { CHECK_IDS, SANDBOX_OPTION_DIFFERENCES, sandboxMcpRelocation, SCORER_VERSION, ScoreRecord, scoreEvaluation } from '../score.ts';
+import { sandboxMcpServer } from '../sandbox/claude-spawn.ts';
+import { DEFAULT_SANDBOX } from '../sandbox/config.ts';
 import type { Check, CheckId, ScoreInput } from '../score.ts';
 import { sha256 } from '../snapshots.ts';
 import { loadGroundTruth } from '../truth.ts';
@@ -926,6 +928,125 @@ describe('scoreEvaluation edge cases', () => {
 
   test('every record lists all checks in order', () => {
     for (const r of records.values()) assert.deepEqual(r.checks.map((c) => c.id), [...CHECK_IDS]);
+  });
+});
+
+describe('setup validation: the sandbox MCP relocation (scorer 13)', () => {
+  const BASELINE_NODE = 'C:\\Program Files\\nodejs\\node.exe';
+  const BASELINE_ARGS = ['C:\\GIT\\test-detective\\src\\mcp\\main.ts', '--enable-trace-summary'];
+  /** The correct run as a sandbox session recorded it: production's sandboxMcpServer, the recorded identity and diffs. */
+  const sandboxInput = async (edit: (o: RunOutcome) => void = () => {}): Promise<ScoreInput> => {
+    const input = await inputFor('correct');
+    const outcome = structuredClone((input.outcome as { value: RunOutcome }).value);
+    const server = sandboxMcpServer(DEFAULT_SANDBOX, outcome.workspace!.root);
+    (outcome.preflight.session as { mcpServers: unknown }).mcpServers = { 'test-detective': server };
+    outcome.configDifferences!.options.push(
+      { path: 'mcpServers.test-detective.args', baseline: [...BASELINE_ARGS], evaluation: server.args },
+      { path: 'mcpServers.test-detective.command', baseline: BASELINE_NODE, evaluation: server.command },
+    );
+    outcome.sandbox = { used: true, runtimeManifestSha256: 'b'.repeat(64), account: 'td-eval', identity: { username: 'td-eval', integrity: 'low' }, launched: true, exitCode: 0, failure: null, teardown: { remaining: 0, killed: 0 }, teardownProblem: null, diagnostics: [] };
+    edit(outcome);
+    return { ...input, outcome: { ok: true, value: RunOutcome.parse(outcome) } };
+  };
+  const diff = (o: RunOutcome, p: string) => o.configDifferences!.options.find((d) => d.path === p)!;
+  const problemsOf = async (edit: (o: RunOutcome) => void) => {
+    const r = scoreEvaluation(await sandboxInput(edit));
+    assert.equal(r.category, 'invalid_setup');
+    return r.setup.problems.join(' | ');
+  };
+
+  test("the scorer's relocation is exactly what the sandbox spawner starts", () => {
+    const server = sandboxMcpServer(DEFAULT_SANDBOX, 'C:\\td-eval\\work\\ws-x\\project');
+    assert.deepEqual({ command: server.command, args: server.args }, sandboxMcpRelocation());
+    assert.deepEqual(sandboxMcpRelocation(), { command: 'C:\\td-eval\\runtime\\bin\\node.exe', args: ['C:\\td-eval\\runtime\\app\\src\\mcp\\main.ts', '--enable-trace-summary'] });
+    assert.deepEqual(SANDBOX_OPTION_DIFFERENCES, ['mcpServers.test-detective.command', 'mcpServers.test-detective.args']);
+  });
+
+  test('a verified sandbox session relocating the MCP server scores like the same run without it', async () => {
+    const r = scoreEvaluation(await sandboxInput());
+    assert.deepEqual(r.setup, { ok: true, problems: [] });
+    const plain = scoreEvaluation(await inputFor('correct'));
+    assert.deepEqual({ ...r, inputs: null }, { ...plain, inputs: null });
+  });
+
+  test('another runtime or executable is refused', async () => {
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.command').evaluation = 'C:\\td-eval\\runtime\\bin\\evil.exe')), /command differs .*not the sandbox runtime's MCP server/);
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.command').evaluation = 'C:\\Program Files\\nodejs\\node.exe')), /command differs/);
+    // A different runtime root, consistently everywhere: the recorded session config gives it away.
+    assert.match(
+      await problemsOf((o) => {
+        const other = sandboxMcpServer({ ...DEFAULT_SANDBOX, root: 'D:\\elsewhere' }, o.workspace!.root);
+        (o.preflight.session as { mcpServers: unknown }).mcpServers = { 'test-detective': other };
+        diff(o, 'mcpServers.test-detective.command').evaluation = other.command;
+        diff(o, 'mcpServers.test-detective.args').evaluation = other.args;
+      }),
+      /recorded session MCP config is not exactly the runtime's server/,
+    );
+  });
+
+  test('modified MCP arguments are refused, in the evaluation or the baseline', async () => {
+    const target = sandboxMcpRelocation();
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.args').evaluation = [target.args[0], '--enable-trace-summary', '--extra'])), /args differs .*not the sandbox runtime's MCP server/);
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.args').evaluation = [target.args[0]])), /args differs/);
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.args').evaluation = ['C:\\td-eval\\runtime\\app\\other.js', '--enable-trace-summary'])), /args differs/);
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.args').baseline = ['C:\\GIT\\test-detective\\src\\other.ts', '--enable-trace-summary'])), /args differs/);
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.args').baseline = [BASELINE_ARGS[0]])), /args differs/);
+  });
+
+  test('an extra or missing MCP server is refused', async () => {
+    assert.match(
+      await problemsOf((o) => o.configDifferences!.options.push({ path: 'mcpServers.other.command', evaluation: 'C:\\td-eval\\runtime\\bin\\node.exe' })),
+      /mcpServers\.other\.command differs/,
+    );
+    assert.match(
+      await problemsOf((o) => {
+        const servers = (o.preflight.session as { mcpServers: Record<string, unknown> }).mcpServers;
+        servers['other'] = servers['test-detective'];
+      }),
+      /recorded session MCP config is not exactly/,
+    );
+    assert.match(
+      await problemsOf((o) => {
+        diff(o, 'mcpServers.test-detective.command').evaluation = undefined;
+        diff(o, 'mcpServers.test-detective.args').evaluation = undefined;
+        (o.preflight.session as { mcpServers: unknown }).mcpServers = {};
+      }),
+      /command differs .*\| .*args differs|args differs .*\| .*command differs/,
+    );
+  });
+
+  test('a changed MCP environment is refused, with or without a sandbox', async () => {
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.env').evaluation = { TEST_DETECTIVE_REPO_ROOT: 'C:\\GIT\\test-detective' })), /env differs .*only TEST_DETECTIVE_REPO_ROOT/);
+    assert.match(await problemsOf((o) => (diff(o, 'mcpServers.test-detective.env').evaluation = { TEST_DETECTIVE_REPO_ROOT: o.workspace!.root, NODE_OPTIONS: '--require x' })), /env differs/);
+    const input = await inputFor('correct');
+    const outcome = structuredClone((input.outcome as { value: RunOutcome }).value);
+    diff(outcome, 'mcpServers.test-detective.env').evaluation = { TEST_DETECTIVE_REPO_ROOT: outcome.workspace!.root, EXTRA: '1' };
+    const r = scoreEvaluation({ ...input, outcome: { ok: true, value: outcome } });
+    assert.match(r.setup.problems.join(' '), /env differs/);
+  });
+
+  test('without a sandbox record, the same relocation is still invalid setup (non-sandbox comparison stays strict)', async () => {
+    const problems = await problemsOf((o) => delete o.sandbox);
+    assert.match(problems, /args differs from the baseline beyond the allowed evaluation changes/);
+    assert.match(problems, /command differs from the baseline beyond the allowed evaluation changes/);
+  });
+
+  test('a tampered or unverified sandbox record does not vouch for the relocation', async () => {
+    const cases: [string, (o: RunOutcome) => void, RegExp][] = [
+      ['medium integrity', (o) => (o.sandbox!.identity = { username: 'td-eval', integrity: 'medium' }), /not the evaluation account at Low integrity/],
+      ['no identity', (o) => (o.sandbox!.identity = null), /not the evaluation account at Low integrity/],
+      ['the developer', (o) => (o.sandbox!.identity = { username: 'Nativ', integrity: 'low' }), /not the evaluation account at Low integrity/],
+      ['another account', (o) => ((o.sandbox!.account = 'someone'), (o.sandbox!.identity = { username: 'someone', integrity: 'low' })), /sandbox account is someone/],
+      ['not launched', (o) => (o.sandbox!.launched = false), /not launched cleanly/],
+      ['a launch failure', (o) => (o.sandbox!.failure = 'Restricted launch refused'), /not launched cleanly/],
+      ['another workspace root', (o) => ((o.preflight.session as { mcpServers: Record<string, { env: unknown }> }).mcpServers['test-detective']!.env = { TEST_DETECTIVE_REPO_ROOT: 'C:\\elsewhere' }), /recorded session MCP config/],
+      ['no recorded session', (o) => (o.preflight.session = null), /recorded session MCP config/],
+    ];
+    for (const [name, edit, expected] of cases) {
+      const problems = await problemsOf(edit);
+      assert.match(problems, /command differs/, name);
+      assert.match(problems, expected, name);
+    }
   });
 });
 
