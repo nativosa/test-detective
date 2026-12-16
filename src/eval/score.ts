@@ -92,7 +92,12 @@ import type { LeakMarkers } from './workspace.ts';
 //    of src/mcp/main.ts, same flag), with a sandbox record of the expected account, launched at Low
 //    integrity without a failure, and a recorded session MCP config of exactly that one server. The
 //    MCP env difference must be exactly the workspace root. Every diagnostic check is that of 12.
-export const SCORER_VERSION = 13;
+// 14: trace_consistency precision (R5). "Retry N has no trace attachment" (and two close forms) is checked
+//    against the attachments get_failure_details recorded for that attempt, not as a citation of that retry's
+//    trace contents; the retry stays attributed whenever anything else in the sentence may be about its trace.
+//    A test-created claim whose verb is followed by no/nothing/none/neither ("the test made no route") is not a
+//    claim. Every other check, and every other trace_consistency item, is that of 13.
+export const SCORER_VERSION = 14;
 
 export const CATEGORIES = [
   'scored',
@@ -1363,6 +1368,24 @@ function traceClaimItem(id: string, status: 'inspected' | 'not_available', testI
 }
 
 /**
+ * "Retry N kept no trace attachment" (v14), checked against the attachments get_failure_details recorded for
+ * that attempt: none recorded passes; one whose file is present contradicts it; one whose file is missing or
+ * wasn't checked, or an attempt the session never saw, goes to review. A missing file is never read as "none recorded".
+ */
+function traceAvailabilityItem(retry: number, testId: string | null, ctx: Context, id: string): Item {
+  const attempt = testId ? ctx.observed.details.get(testId)?.attempts.find((a) => a.retry === retry) : undefined;
+  const claim = `says retry ${retry} has no trace attachment`;
+  if (!attempt) return { id, status: 'review', detail: `${claim}, but get_failure_details shows no such attempt for this test`, tag: 'unresolved' };
+  const traces = attempt.attachments.filter((a) => a.name === 'trace');
+  if (traces.length === 0) return { id, status: 'pass', detail: `retry ${retry}: get_failure_details records no trace attachment for this attempt`, tag: 'consistent' };
+  const present = traces.find((a) => a.location === 'repo' && a.exists === true);
+  if (present) return { id, status: 'fail', detail: `${claim}, but get_failure_details records one and its file is present (${present.path})`, tag: 'contradiction' };
+  const [first] = traces;
+  const state = first!.exists === false ? `is missing (${first!.path ?? first!.location})` : `was not checked (location ${first!.location})`;
+  return { id, status: 'review', detail: `${claim}, but get_failure_details records one whose file ${state}; a missing file does not show that none was recorded`, tag: 'unresolved' };
+}
+
+/**
  * A required trace met through get_trace_summary. With truth observations, a returned summary must
  * contain each of them; without, a fully read summary (status ok) is enough. What is missing from a
  * partial read may be in the unread part, so it goes to review (level partial), never to fail.
@@ -1440,11 +1463,29 @@ const STATUS_CHANGED_CLAIM = /statusChanged["'`]?\s*[:=]\s*(true|false)/i;
 const UNCHANGED_CLAIM = /\bunchanged\b|\bpass(?:ed|es)? (?:it |the response |the error )?(?:through|on) (?:as[- ]is|unmodified)|\bnot (?:changed|modified|altered)\b/i;
 const CHANGED_CLAIM = /\b(?:status|response)\b[^.;]{0,30}\b(?:was |were )?(?:changed|modified|rewritten|overridden|altered)\b|\b(?:changed|modified|rewrote|overrode|altered)\b[^.;]{0,20}\b(?:status|response)\b/i;
 const FETCHED_STATUS_CLAIM = /fetchedStatus["'`]?\s*[:=]\s*(\d{3})|\bbackend (?:returned|responded with|sent) (?:an? )?(?:HTTP )?(\d{3})\b/i;
-const TEST_CREATED_CLAIM = /\btest[- ](?:created|generated|fabricated|made|built)\b|\b(?:created|fabricated|built|generated|invented) by the test\b|\bthe test (?:itself )?(?:created|fabricated|built|generated|invented) (?:the|a|an|its own)\b|\b(?:mocked|stubbed|faked) (?:the |a |an )?(?:500|response|error|status)\b/i;
+// v14: "the test made no route" negates the object, so a verb followed by no/nothing/none/neither is no claim;
+// the search goes on, so a later real claim in the same sentence still counts.
+// That excluded phrase's own "no" never negates a later claim ("the test made no route, but the 500 is test-created").
+const NEGATED_OBJECT = /\btest[- ](?:created|generated|fabricated|made|built)\s+(?:no|nothing|none|neither)\b/gi;
+const TEST_CREATED_CLAIM = /\btest[- ](?:created|generated|fabricated|made|built)\b(?!\s+(?:no|nothing|none|neither)\b)|\b(?:created|fabricated|built|generated|invented) by the test\b|\bthe test (?:itself )?(?:created|fabricated|built|generated|invented) (?:the|a|an|its own)\b|\b(?:mocked|stubbed|faked) (?:the |a |an )?(?:500|response|error|status)\b/i;
 const NO_BACKEND_CLAIM = /\bno (?:backend|server) (?:fetch|request|call)|\bnever reached the (?:backend|server)\b|\b(?:did not|didn't) reach the (?:backend|server)\b/i;
 const ABSENCE_CLAIM = /\bno (page ?errors?|failed requests?|network (?:errors?|failures?)|console errors?)\b/i;
 const COMPLETE_CLAIM = /\b(?:complete|full|entire|whole) trace\b|\bfully read\b|coverage\.complete["'`]?\s*[:=]\s*true/i;
 const NEGATION_BEFORE = /\b(not|never|no|without|cannot|can't|doesn't|does not|isn't|is not)\b[^.;]{0,30}$/i;
+// v14: an attempt that kept no trace attachment ("retry 1 has no trace attachment", "no trace for retry 1",
+// "retry 1 did not keep a trace"). It is about the report's attachments, not the trace's contents, so it is
+// checked against get_failure_details. The window never crosses another "retry", and "no trace errors/events
+// …" is about contents, not an attachment.
+const NOT_CONTENTS = String.raw`(?!\s+(?:errors?|events?|records?|entries|data|shows?|showed|contains?|of)\b)`;
+const WINDOW = String.raw`(?:(?!\bretry\b)[^.;]){0,40}?`;
+const TRACE_UNAVAILABLE_CLAIM = new RegExp(
+  String.raw`\bretry\s*#?\s*(\d+)\b${WINDOW}\b(?:has|had|have|kept|keeps|left|produced|recorded|with)\s+no\s+trace(?:\s+(?:attachment|file|archive))?\b${NOT_CONTENTS}` +
+    String.raw`|\bno\s+trace(?:\s+(?:attachment|file|archive))?\s+(?:for|on|from|in)\s+(?:the\s+)?retry\s*#?\s*(\d+)\b` +
+    String.raw`|\bretry\s*#?\s*(\d+)\b${WINDOW}\b(?:did not|didn't|does not|doesn't)\s+(?:keep|have|produce|record|retain|leave)\s+(?:a\s+|any\s+)?trace\b${NOT_CONTENTS}`,
+  'gi',
+);
+// "retry 0's trace", "the trace of retry 0": content explicitly owned by that attempt.
+const OWNED_TRACE = /\bretry\s*#?\s*(\d+)(?:'s|’s)?\s+trace\b|\btrace\s+(?:of|for|from)\s+(?:the\s+)?retry\s*#?\s*(\d+)\b/gi;
 
 function samePath(claimed: string, observed: string | null): boolean {
   if (observed === null) return false;
@@ -1478,9 +1519,35 @@ function traceConsistencyCheck(ctx: Context, matched: Matched[]): Check {
         const id = (kind: string, what: string) => `${m.test.title}: ${kind} ${what}`;
         // Retry attribution. A retry stated with its trace status ("retry 1: missing") is judged by
         // that status below; a retry cited for its contents must have returned trace evidence.
+        const paths = [...new Set([...sentence.matchAll(PATH_IN_TEXT)].map((x) => x[1]!.replace(/[.,:]+$/, '')).filter((p) => !FILE_EXT.test(p)))];
+        const statuses = [...new Set([...sentence.matchAll(STATUS_IN_TEXT)].map((x) => Number(x[1])))];
+        const marker = MARKER_CLAIM.exec(sentence);
+        const link = LINK_CLAIM.exec(sentence);
+        const changed = STATUS_CHANGED_CLAIM.exec(sentence)?.[1]?.toLowerCase() === 'true' ? true : STATUS_CHANGED_CLAIM.test(sentence) || UNCHANGED_CLAIM.test(sentence) ? false : CHANGED_CLAIM.test(sentence) ? true : null;
+        const fetched = FETCHED_STATUS_CLAIM.exec(sentence);
+        const created = TEST_CREATED_CLAIM.exec(sentence);
+        const createdNegated = created ? NEGATION_BEFORE.test(sentence.slice(0, created.index).replace(NEGATED_OBJECT, ' ')) : false;
+        const noBackend = NO_BACKEND_CLAIM.test(sentence);
+        const absence = ABSENCE_CLAIM.exec(sentence);
+        const complete = COMPLETE_CLAIM.exec(sentence);
+        const networkClaim = (paths.length > 0 && statuses.length > 0) || marker || link || changed !== null || fetched || (created && !createdNegated) || noBackend;
+
+        // Trace availability (v14): checked against the attempt's recorded attachments.
+        const unavailable = new Map([...sentence.matchAll(TRACE_UNAVAILABLE_CLAIM)].map((x) => [Number(x[1] ?? x[2] ?? x[3]), x[0]]));
+        for (const retry of unavailable.keys()) add(traceAvailabilityItem(retry, m.testId, ctx, id('trace availability', `retry ${retry}`)));
+        // Such a retry is not a citation of its trace's contents only when nothing else in the sentence can be:
+        // no other mention of it, no other "trace" apart from another attempt's own ("retry 0's trace"), and a
+        // content shape only when such an owned trace carries it. Anything less clear stays attributed (v13).
+        const rest = [...unavailable.values()].reduce((s, text) => s.replace(text, ' '), sentence);
+        const owned = [...rest.matchAll(OWNED_TRACE)].filter((x) => !unavailable.has(Number(x[1] ?? x[2])));
+        const residue = owned.reduce((s, x) => s.replace(x[0], ' '), rest);
+        const contentShape = !!(networkClaim || absence || complete);
+        const availabilityOnly = (retry: number) =>
+          unavailable.has(retry) && !new RegExp(String.raw`\bretry\s*#?\s*${retry}\b`, 'i').test(residue) && !/\btrace\b/i.test(residue) && (!contentShape || owned.length > 0);
+
         const stated = new Map([...sentence.matchAll(RETRY_STATUS)].map((x) => [Number(x[1]), x[2]!.toLowerCase()]));
         const mentioned = [...new Set([...sentence.matchAll(/\bretry\s*#?\s*(\d+)\b/gi)].map((x) => Number(x[1])))];
-        const retries = mentioned.filter((r) => stated.get(r) !== 'missing' && stated.get(r) !== 'unsupported');
+        const retries = mentioned.filter((r) => stated.get(r) !== 'missing' && stated.get(r) !== 'unsupported' && !availabilityOnly(r));
         for (const retry of retries.filter((r) => !stated.has(r))) {
           const calls = all.filter((t) => t.retry === retry);
           if (calls.some(usable)) add({ id: id('retry', String(retry)), status: 'pass', detail: `retry ${retry}: get_trace_summary returned trace evidence`, tag: 'consistent' });
@@ -1503,18 +1570,6 @@ function traceConsistencyCheck(ctx: Context, matched: Matched[]): Check {
         }
 
         const chosen = retries.length > 0 ? obtained.filter((t) => retries.includes(t.retry ?? -1)) : obtained;
-        const paths = [...new Set([...sentence.matchAll(PATH_IN_TEXT)].map((x) => x[1]!.replace(/[.,:]+$/, '')).filter((p) => !FILE_EXT.test(p)))];
-        const statuses = [...new Set([...sentence.matchAll(STATUS_IN_TEXT)].map((x) => Number(x[1])))];
-        const marker = MARKER_CLAIM.exec(sentence);
-        const link = LINK_CLAIM.exec(sentence);
-        const changed = STATUS_CHANGED_CLAIM.exec(sentence)?.[1]?.toLowerCase() === 'true' ? true : STATUS_CHANGED_CLAIM.test(sentence) || UNCHANGED_CLAIM.test(sentence) ? false : CHANGED_CLAIM.test(sentence) ? true : null;
-        const fetched = FETCHED_STATUS_CLAIM.exec(sentence);
-        const created = TEST_CREATED_CLAIM.exec(sentence);
-        const createdNegated = created ? NEGATION_BEFORE.test(sentence.slice(0, created.index)) : false;
-        const noBackend = NO_BACKEND_CLAIM.test(sentence);
-        const absence = ABSENCE_CLAIM.exec(sentence);
-        const complete = COMPLETE_CLAIM.exec(sentence);
-        const networkClaim = (paths.length > 0 && statuses.length > 0) || marker || link || changed !== null || fetched || (created && !createdNegated) || noBackend;
         if (!networkClaim && !absence && !complete) continue;
 
         if (chosen.length === 0) {

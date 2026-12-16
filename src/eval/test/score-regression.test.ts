@@ -37,7 +37,7 @@ import type { FakeRunOptions } from './helpers.ts';
 // fixes one must update the case and the README table, not be blocked by it. Cases marked `fixedIn`
 // were limitations under an earlier scorer; `fixedIn.before` keeps the behavior pinned then.
 
-const RECORDED_UNDER = 13;
+const RECORDED_UNDER = 14;
 
 type Classification = ModelInvestigation['classification'];
 type Level = ModelInvestigation['confidence']['level'];
@@ -1005,6 +1005,17 @@ const S13: Scenario = {
       steps: [`Run the test again${', then wait'.repeat(POLARITY_LIMITS.maxClauses + 5)}.${'\n- then wait'.repeat(10)}`],
       expect: { verdict: 'exact', fixes: ['fix-server', 'keep-test'], incomplete: ['recommendation'], acceptance: 'pending_review', pending: ['recommendation'] },
     },
+    {
+      id: 'S13-E24',
+      category: 'E',
+      about: 'the R4b pilot sentence "The test made no route …" in a trace claim is not a test-created claim',
+      points: [
+        ...NEUTRAL,
+        ['Inference (get_trace_summary retry 0: ok): The test made no route and the trace has no route calls, so the 503 came from the server under test, not from the test.', 'trace'],
+      ],
+      expect: { verdict: 'exact', fixes: ['fix-server', 'keep-test'], acceptance: 'accepted' },
+      fixedIn: { version: 14, before: 'trace_consistency fail: "test made" read as a test-created claim, contradicted by the complete summary; not_accepted' },
+    },
   ],
 };
 
@@ -1509,7 +1520,7 @@ describe('R1 regression corpus: harness', () => {
   test('the fixed and remaining limitations are the reviewed ones', () => {
     const all = SCENARIOS.flatMap((s) => s.cases);
     assert.deepEqual(all.filter((c) => c.fixedIn).map((c) => c.id), [
-      'S11-E3', 'S11-E4', 'S11-E5', 'S13-C5', 'S13-C12', 'S13-E6', 'S13-E7', 'S13-E8', 'S13-E9', 'S13-E10', 'S13-E13', 'S13-E14', 'S13-E15', 'S13-E16', 'S14-E3', 'S14-E4', 'S14-E5', 'S14-E6', 'S14-E17',
+      'S11-E3', 'S11-E4', 'S11-E5', 'S13-C5', 'S13-C12', 'S13-E6', 'S13-E7', 'S13-E8', 'S13-E9', 'S13-E10', 'S13-E13', 'S13-E14', 'S13-E15', 'S13-E16', 'S13-E24', 'S14-E3', 'S14-E4', 'S14-E5', 'S14-E6', 'S14-E17',
       'S14-E20',
     ]);
     assert.deepEqual(all.filter((c) => c.limitation).map((c) => c.id), ['S11-C5', 'S11-D8', 'S13-A7', 'S13-C24', 'S13-C25', 'S13-D9', 'S13-E11', 'S13-E17', 'S13-E18', 'S13-E19', 'S14-C7', 'S14-D8', 'S14-E19']);

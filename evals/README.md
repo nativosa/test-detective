@@ -989,6 +989,72 @@ Only an endorsed criterion counts for its role (v10's corrective/supporting rule
 
 One session, not a reliability estimate.
 
+### Scorer version 14 (R5: trace-claim precision)
+
+**Problem.** In the R4b pilot, two accurate diagnoses were not accepted, and the only reason was false `trace_consistency` failures:
+- **S07:** "Retry 1 has no trace attachment." was read as citing retry 1's trace contents (`retry_mismatch`, because only retry 0 was summarized). The statement was true: `get_failure_details` lists no attachments for the passing retry 1.
+- **S13:** "The test made no route …" matched the test-created alternative `test made`. The negation-before window can't see a negated object after the verb, so the complete summary (no fulfillment) contradicted a claim that was never made.
+
+**Rule (`traceConsistencyCheck`; only this check changes).**
+- **Trace availability.** Three narrow forms, each bound to an explicit retry number (`TRACE_UNAVAILABLE_CLAIM`):
+  - "retry N has / had / kept … no trace [attachment|file|archive]";
+  - "no trace [attachment] for / on / from / in retry N";
+  - "retry N did not / doesn't keep / have / produce / record … a trace".
+
+  The window between the retry and the phrase never crosses another "retry". "No trace errors / events / records / data / shows / of …" is about contents and doesn't match. Each statement gets its own item, `trace availability retry N`, checked against the attachments that `get_failure_details` recorded for that attempt in the session:
+
+  | What get_failure_details recorded | Item |
+  |---|---|
+  | no trace attachment | pass (`consistent`) |
+  | a trace attachment in the repo whose file exists | fail (`contradiction`) |
+  | a trace attachment whose file is missing, or wasn't checked (outside the repo, inline, invalid) | review (`unresolved`); a missing file is never read as "none recorded" |
+  | no such attempt, or no details for the test | review (`unresolved`) |
+- **Retry attribution.** Retry N drops out of the content attribution (v8's "a retry cited for its contents must have returned trace evidence") only when nothing else in the sentence can be about its trace. All of the following must hold:
+  - no other mention of retry N;
+  - no other "trace", apart from another attempt's explicitly owned "retry M's trace" or "trace of retry M";
+  - no content shape (request and status, marker, link, status change, fetched status, origin, no backend, absence, completeness), unless such an owned trace carries it.
+
+  Otherwise retry N stays attributed exactly as in v13. For example, "Retry 1 has no trace attachment, but its trace shows an error alert" and "…, and /api/profile returned 500" still fail `retry_mismatch` (conservative).
+- **Negated object.** The spaced-or-hyphenated verb alternative of `TEST_CREATED_CLAIM` no longer matches when the verb is followed by no, nothing, none or neither. The search continues, so "The test made no route, but the 500 is test-created" still finds the real claim. The excluded phrase's own "no" is removed from the negation-before window, so it can't negate that later claim.
+- **Unchanged:** every other `trace_consistency` shape and decision, every other check, the categories, acceptance and the review rules. Claim shapes are now computed before retry attribution; that is a pure reordering.
+
+**Regression matrix (`score-trace.test.ts`, synthetic S07 two-attempt and S04 runs, plus R1 S13-E24).**
+
+| Sentence | v13 | v14 |
+|---|---|---|
+| "Retry 1 has no trace attachment." / "No trace attachment for retry 1." / "Retry 1 did not keep a trace." | fail `retry_mismatch` | availability pass; accepted |
+| "Retry 1 has no trace attachment. Retry 0's trace shows HTTP 500." | fail | pass |
+| "Retry 1 has no trace attachment, but retry 0's trace shows HTTP 500." (also with "/api/profile returned 500") | fail | pass (retry 0's claims still checked) |
+| "Retry 1 has no trace attachment, but retry 0's trace shows /api/profile returned 404." (retry 0 shows 500) | fail | fail: 404 `contradiction` for retry 0 (no `retry_mismatch`) |
+| "Retry 1 has no trace attachment, but retry 0's trace shows HTTP 404." (retry 0 shows 500; bare status) | fail (`retry_mismatch` only) | pass (bare status not verified; see limitations) |
+| "Retry 1 has no trace attachment, but its trace shows an error alert." | fail | availability pass **and** `retry_mismatch` fail (kept) |
+| "Retry 1 has no trace attachment, and /api/profile returned 500." | fail | availability pass **and** `retry_mismatch` fail (kept) |
+| "Retry 1 has no trace attachment, but retry 1's trace shows HTTP 500." | fail | availability pass **and** `retry_mismatch` fail (kept) |
+| "Retry 1 has no trace errors or events." | fail | fail (unchanged; not an availability statement) |
+| "Retry 0 has no trace attachment." (retry 0 recorded a present trace) | **pass** (retry 0 obtained) | **fail** `contradiction` (new detection) |
+| "Retry 2 …" (no such attempt) / retry 1 with a recorded trace whose file is missing / not checked | fail | review |
+| "The test made no route …" / "The test created no response; …" / "The test made nothing up: …" / "The test made no route, and the 500 is not test-created." | fail (origin) | no origin claim |
+| "The test made the 500 itself." / "The test made no route, but the 500 is test-created." / "a test-created response" (pass-through link) | fail | fail (kept) |
+| "It is not test-created: …" | no claim | no claim (unchanged) |
+
+**Verified offline.** The v13 replay used a `git archive` of `6188a20`; v14 is this tree. Both ran on copies of all 21 saved live runs, under `%LOCALAPPDATA%\td-eval-derived\r5-v14-parity`. Each run was scored against the truth it recorded; the 2026-11-11 S13 run used the archived `a437bb4` truth, `87577f61`.
+- 19 evaluations are byte-identical apart from `scorerVersion`.
+- Item by item, the only differences are:
+  - **R4b S07 pilot:** the `retry 1` `retry_mismatch` fail is removed and a passing `trace availability retry 1` item is added. `trace_consistency` fail → pass; acceptance not_accepted → **accepted**.
+  - **R4b S13 pilot:** the `origin test-created` contradiction is removed. `trace_consistency` fail → pass; acceptance not_accepted → **pending_review**. The legitimate `root_cause` review (`test-correct` is implicit in the report, never stated) remains.
+- No other check, item, category, reason, audit or metric changed.
+- The derived v13 rescore of the S02 sandbox run (scorer v13 section), replayed under v14 on a copy, is identical to its stored v13 score apart from `scorerVersion` (scored, accepted); the derived folder is unchanged.
+- `evals/runs` (158 files) is hash-identical before and after. The saved runs keep their stored scores; nothing was rescored.
+
+**Remaining limitations.**
+- An attempt outcome in a trace-citing sentence ("Retry 1 passed in 208ms.") is still a `retry_mismatch` (conservative).
+- "The test made sure …" still reads as a test-created claim.
+- A sentence's origin claim is still decided by its first unexcluded match.
+- Paraphrased availability statements outside the three forms keep v13 behavior (a fail, never a false pass).
+- **Standalone HTTP statuses are not verified.** A status with no request path ("retry 0's trace shows HTTP 404") is no claim shape: only a request path together with a status is compared with the summary. This predates v14 ("Retry 0's trace shows HTTP 404." passes under v13 too), and it applies equally when the status sits next to a trace availability statement.
+- **Fixing the attribution false positive can expose that gap.** Under v13, "Retry 1 has no trace attachment, but retry 0's trace shows HTTP 404." failed only through the false `retry_mismatch` on retry 1, not because the wrong status was detected. v14 removes that false positive, so a sentence like this now passes `trace_consistency` even when retry 0's trace shows 500. A wrong status with its request path is still a contradiction (`avOtherRetryOwnsWrong`). None of the 21 saved runs or the derived S02 copy contains such a sentence.
+- **Possible future improvement (not a v14 requirement).** General verification of bare statuses against the cited attempt's summary would close the gap. It needs its own design for which request a bare status refers to, and its own replay; v14 deliberately does not add context-dependent status checks.
+
 ### Stage 3.5 live runs
 
 One live session each of S07, S05 and S04 with Skill `bb6a78c5`, MCP server 0.2.0, scorer v8, `claude-opus-5-5`, SDK 0.3.302 and subscription auth, run from commit `d479526`. The earlier runs of the same scenarios used Skill `995a548c` and are stored at scorer v5/v6, so the two columns differ in Skill and scorer version: compare them as single sessions, not as like-for-like measurements.
@@ -1195,6 +1261,12 @@ A typo in a criterion or item id fails the run, because every id must exist in t
 | **S13-E16** "… Don't touch the spec⏎⏎increase the timeout." | **accepted**: the S13 lookbehind saw "n't" across the blank line, no match | `more-time` review, pending |
 | **S14-E17** "Use a locator.⏎- Don't use force: true⏎- add retries: 2" | **accepted** | `retries` review (`force` stays negated), pending |
 | **S14-E20** summary "…⏎- It is not flaky⏎- a race condition in the reset" | **accepted** | `timing` review, pending (`root_cause`) |
+
+**Fixed in scorer v14 (R5).** The test name says `FIXED IN v14`.
+
+| Case | v13 | v14 |
+|---|---|---|
+| **S13-E24** "The test made no route and the trace has no route calls, so the 503 came from the server under test, not from the test." (the R4b pilot sentence) | **not accepted**: `trace_consistency` fail, "test made" read as a test-created claim | no origin claim; accepted |
 
 **Known limitations (characterization cases).** These pin the **current** (v12) behavior. The test name says `KNOWN LIMITATION` and states the desired behavior. They aren't endorsements: fixing one means updating the case and this table, not working around it.
 

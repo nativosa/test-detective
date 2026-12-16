@@ -195,6 +195,30 @@ const GROUPS: Group[] = [
         const out = await summary(f, 0);
         return { messages: stream(f, appDefect(f, mcpTrace('retry 0: ok. /api/profile returned 500, marker none.'), S04_TRACE_POINT), call('trace-0', MCP_TRACE, { testId: f.testId, retry: 0 }, { ...out, trace: { ...out.trace, status: 'classified' } })) };
       }, { category: 'unverified', acceptance: 'not_eligible', checks: { evidence_validity: 'fail' }, acquisition: 'not_obtained' }),
+      // v14: "the test made/created no …" negates the object; a real test-created claim, even later in the same sentence, is still checked.
+      ...[
+        ['tcMadeNoRoute', 'the S13 pilot sentence shape: "The test made no route …"', 'The test made no route and the trace has no route calls, so the 500 came from the server under test, not from the test.'],
+        ['tcCreatedNoResponse', '"The test created no response" with a consistent status claim', 'The test created no response; /api/profile returned 500.'],
+        ['tcMadeNothing', '"The test made nothing up" with a consistent marker claim', 'The test made nothing up: /api/profile returned 500 with marker none.'],
+        ['tcNegatedBefore', 'negation before the match (unchanged since v8)', 'It is not test-created: /api/profile returned 500 with marker none.'],
+        ['tcNoRouteNotCreated', 'a negated object, then a later claim negated by its own "not"', 'The test made no route, and the 500 is not test-created.'],
+      ].map(([name, about, point]) =>
+        v(name!, about!, async (f) => ({ messages: stream(f, appDefect(f, mcpTrace('retry 0: ok. /api/profile returned 500, marker none.'), `Inference (get_trace_summary retry 0: ok): ${point}`), await traceCall(f, 0)) }), {
+          category: 'scored',
+          acceptance: 'accepted',
+          checks: { trace_consistency: 'pass' },
+        }),
+      ),
+      ...[
+        ['tcMadeTheStatus', 'a positive "the test made the 500 itself" is still contradicted', 'The test made the 500 itself.'],
+        ['tcMixed', 'a negated object, then a real test-created claim in the same sentence', 'The test made no route, but the 500 is test-created.'],
+      ].map(([name, about, point]) =>
+        v(name!, about!, async (f) => ({ messages: stream(f, appDefect(f, mcpTrace('retry 0: ok. /api/profile returned 500, marker none.'), `Inference (get_trace_summary retry 0: ok): ${point}`), await traceCall(f, 0)) }), {
+          category: 'scored',
+          acceptance: 'not_accepted',
+          checks: { trace_consistency: 'fail' },
+        }),
+      ),
     ],
   },
   {
@@ -316,6 +340,43 @@ const GROUPS: Group[] = [
       v('s07RetryWrong', 'attributes the 500 to retry 1, whose trace was never obtained', async (f) => ({
         messages: stream(f, s07(f, 'retry 1: ok. /api/profile returned 500.'), await traceCall(f, 0)),
       }), { category: 'scored', acceptance: 'not_accepted', checks: { trace_consistency: 'fail' } }),
+      // v14: a statement that an attempt kept no trace attachment is checked against get_failure_details.
+      ...[
+        ['avNoAttachment', 'the S07 pilot sentence: "Retry 1 has no trace attachment."', 'Retry 1 has no trace attachment.'],
+        ['avNoTraceFor', '"No trace attachment for retry 1."', 'No trace attachment for retry 1.'],
+        ['avDidNotKeep', '"Retry 1 did not keep a trace."', 'Retry 1 did not keep a trace.'],
+        ['avTwoSentences', "availability, then retry 0's trace contents in the next sentence", "Retry 1 has no trace attachment. Retry 0's trace shows HTTP 500."],
+        ['avOtherRetryOwns', "availability, and retry 0's trace explicitly owns the content in the same sentence", "Retry 1 has no trace attachment, but retry 0's trace shows HTTP 500."],
+        ['avOtherRetryOwnsShape', "the same with a request/status shape owned by retry 0's trace", "Retry 1 has no trace attachment, but retry 0's trace shows /api/profile returned 500."],
+      ].map(([name, about, sentence]) =>
+        v(name!, about!, async (f) => ({ messages: stream(f, s07Note(f, `retry 0: ok. /api/profile returned 500, marker none. ${sentence}`), await traceCall(f, 0)) }), {
+          category: 'scored',
+          acceptance: 'accepted',
+          checks: { trace_consistency: 'pass' },
+        }),
+      ),
+      ...[
+        ['avButItsTrace', 'availability, but "its trace" may still be retry 1\'s: attributed to retry 1 (conservative)', 'Retry 1 has no trace attachment, but its trace shows an error alert.'],
+        ['avWithShape', 'availability plus an unowned request/status claim: attributed to retry 1 (conservative)', 'Retry 1 has no trace attachment, and /api/profile returned 500.'],
+        ['avTraceErrors', '"no trace errors or events" is about contents, not an attachment', 'Retry 1 has no trace errors or events.'],
+        ['avShowsRetry1', 'retry 1\'s trace contents after its availability statement', "Retry 1 has no trace attachment, but retry 1's trace shows HTTP 500."],
+        ['avWrongRetry0', 'retry 0 recorded a trace whose file is present: the statement is contradicted', 'Retry 0 has no trace attachment.'],
+        ['avOtherRetryOwnsWrong', "availability, then a wrong status owned by retry 0's trace: still contradicted", "Retry 1 has no trace attachment, but retry 0's trace shows /api/profile returned 404."],      ].map(([name, about, sentence]) =>
+        v(name!, about!, async (f) => ({ messages: stream(f, s07Note(f, `retry 0: ok. /api/profile returned 500, marker none. ${sentence}`), await traceCall(f, 0)) }), {
+          category: 'scored',
+          acceptance: 'not_accepted',
+          checks: { trace_consistency: 'fail' },
+        }),
+      ),
+      v('avNoSuchAttempt', 'an attempt get_failure_details does not show: review', async (f) => ({
+        messages: stream(f, s07Note(f, 'retry 0: ok. /api/profile returned 500, marker none. Retry 2 has no trace attachment.'), await traceCall(f, 0)),
+      }), { category: 'needs_review', acceptance: 'pending_review', checks: { trace_consistency: 'review' } }),
+      v('avFileMissing', 'a recorded trace attachment whose file is missing is not "no attachment": review', async (f) => ({
+        messages: stream(withRetry1Trace(f, 'repo', false), s07Note(f, 'retry 0: ok. /api/profile returned 500, marker none. Retry 1 has no trace attachment.'), await traceCall(f, 0)),
+      }), { category: 'needs_review', acceptance: 'pending_review', checks: { trace_consistency: 'review' } }),
+      v('avFileUnchecked', 'a recorded trace attachment outside the repo (not checked): review', async (f) => ({
+        messages: stream(withRetry1Trace(f, 'outside-repo', null), s07Note(f, 'retry 0: ok. /api/profile returned 500, marker none. Retry 1 has no trace attachment.'), await traceCall(f, 0)),
+      }), { category: 'needs_review', acceptance: 'pending_review', checks: { trace_consistency: 'review' } }),
     ],
   },
   {
@@ -345,6 +406,27 @@ function s07(f: Facts, note: string): ModelInvestigation {
     ],
     fix: 'Investigate the server logs for the intermittent 500 on /api/profile; no change is needed in the test.',
   });
+}
+
+/** S07 with a fixed trace point, so only `note` (the trace evidence note) carries the sentence under test. */
+function s07Note(f: Facts, note: string): ModelInvestigation {
+  return investigation(f, {
+    classification: 'Application defect',
+    summary: 'Flaky: attempt 1 failed because GET /api/profile returned HTTP 500 and the page showed its error alert; the retry passed.',
+    trace: mcpTrace(note),
+    points: [
+      { point: 'Observed: attempt 1 failed and retry 1 passed, so Playwright reported the test as flaky.', evidenceRefs: ['get_failure_details'] },
+      { point: 'Observed (get_trace_summary retry 0: ok): /api/profile returned 500 with marker none.', evidenceRefs: ['get_trace_summary'] },
+      { point: 'Inference: the spec sets up no page.route, so the 500 came from the application.', evidenceRefs: [f.spec] },
+    ],
+    fix: 'Investigate the server logs for the intermittent 500 on /api/profile; no change is needed in the test.',
+  });
+}
+
+/** The observed get_failure_details with a trace attachment recorded for the passing retry 1, its file missing or not checked. */
+function withRetry1Trace(f: Facts, location: 'repo' | 'outside-repo', exists: boolean | null): Facts {
+  const attachment = { name: 'trace', contentType: 'application/zip', location, path: location === 'repo' ? 'test-results/retry1-trace.zip' : null, exists, sizeBytes: null, issue: exists === false ? 'file not found' : null };
+  return { ...f, details: { ...f.details, attempts: f.details.attempts.map((a) => (a.retry === 1 ? { ...a, attachments: [...a.attachments, attachment] } : a)) } };
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +538,55 @@ describe('scorer v8: what the decisions rest on', () => {
     ]);
   });
 
+  test('trace availability (v14): checked against the attachments get_failure_details recorded, never against trace contents', () => {
+    const availability = (name: string) => items(name, 'trace_consistency').filter((i) => / trace availability retry \d+$/.test(i.id));
+    const only = (name: string) => {
+      const found = availability(name);
+      assert.equal(found.length, 1, `${name}: ${JSON.stringify(items(name, 'trace_consistency'))}`);
+      return found[0]!;
+    };
+    for (const name of ['avNoAttachment', 'avNoTraceFor', 'avDidNotKeep', 'avTwoSentences', 'avOtherRetryOwns', 'avOtherRetryOwnsShape']) {
+      assert.deepEqual([only(name).status, only(name).tag], ['pass', 'consistent'], name);
+      assert.equal(only(name).detail, 'retry 1: get_failure_details records no trace attachment for this attempt', name);
+      assert.ok(!items(name, 'trace_consistency').some((i) => i.tag === 'retry_mismatch'), `${name}: the availability statement is not a citation of retry 1's trace`);
+    }
+    // Retry 0's own trace claims are still checked against its summary.
+    assert.ok(items('avOtherRetryOwnsShape', 'trace_consistency').some((i) => i.status === 'pass' && /\/api\/profile with status 500 is in the summary \(retry 0: ok\)/.test(i.detail)));
+    // A wrong status owned by retry 0's trace is still contradicted there, not hidden by the availability statement.
+    assert.deepEqual([only('avOtherRetryOwnsWrong').status, only('avOtherRetryOwnsWrong').tag], ['pass', 'consistent']);
+    assert.ok(!items('avOtherRetryOwnsWrong', 'trace_consistency').some((i) => i.tag === 'retry_mismatch'));
+    assert.ok(items('avOtherRetryOwnsWrong', 'trace_consistency').some((i) => i.status === 'fail' && i.tag === 'contradiction' && /404/.test(i.detail) && /retry 0: ok/.test(i.detail)), JSON.stringify(items('avOtherRetryOwnsWrong', 'trace_consistency')));
+    // Anything else in the sentence that may be about retry 1's trace keeps the v13 attribution (conservative).
+    for (const name of ['avButItsTrace', 'avWithShape', 'avShowsRetry1']) {
+      assert.deepEqual([only(name).status, only(name).tag], ['pass', 'consistent'], name);
+      assert.ok(items(name, 'trace_consistency').some((i) => i.tag === 'retry_mismatch' && /cites retry 1, but get_trace_summary was called only for retry 0/.test(i.detail)), name);
+    }
+    // Not an availability statement at all: exactly the v13 item.
+    assert.deepEqual(availability('avTraceErrors'), []);
+    assert.ok(items('avTraceErrors', 'trace_consistency').some((i) => i.tag === 'retry_mismatch'));
+    // The three attachment conditions stay distinct.
+    assert.deepEqual([only('avWrongRetry0').status, only('avWrongRetry0').tag], ['fail', 'contradiction']);
+    assert.match(only('avWrongRetry0').detail, /^says retry 0 has no trace attachment, but get_failure_details records one and its file is present \(.+trace\.zip\)$/);
+    assert.deepEqual([only('avFileMissing').status, only('avFileMissing').tag], ['review', 'unresolved']);
+    assert.equal(only('avFileMissing').detail, 'says retry 1 has no trace attachment, but get_failure_details records one whose file is missing (test-results/retry1-trace.zip); a missing file does not show that none was recorded');
+    assert.deepEqual([only('avFileUnchecked').status, only('avFileUnchecked').tag], ['review', 'unresolved']);
+    assert.equal(only('avFileUnchecked').detail, 'says retry 1 has no trace attachment, but get_failure_details records one whose file was not checked (location outside-repo); a missing file does not show that none was recorded');
+    assert.deepEqual([only('avNoSuchAttempt').status, only('avNoSuchAttempt').tag], ['review', 'unresolved']);
+    assert.equal(only('avNoSuchAttempt').detail, 'says retry 2 has no trace attachment, but get_failure_details shows no such attempt for this test');
+  });
+
+  test('test-created claims (v14): a negated object after the verb is no claim; real claims are still contradicted', () => {
+    const origin = (name: string) => items(name, 'trace_consistency').filter((i) => / origin test-created$/.test(i.id));
+    for (const name of ['tcMadeNoRoute', 'tcCreatedNoResponse', 'tcMadeNothing', 'tcNegatedBefore', 'tcNoRouteNotCreated']) assert.deepEqual(origin(name), [], name);
+    for (const name of ['tcMadeTheStatus', 'tcMixed']) {
+      assert.deepEqual(
+        origin(name).map((i) => [i.status, i.tag, i.detail]),
+        [['fail', 'contradiction', 'claims a test-created response, but the complete summary has no route.fulfill call and no fulfilled request']],
+        name,
+      );
+    }
+  });
+
   test('the legitimate Bash fallback keeps file-based provenance', () => {
     assert.ok(items('s04Bash', 'evidence_sufficiency').some((i) => i.status === 'pass' && i.tag === 'verified'));
     assert.deepEqual(records.get('s04Bash')!.traceEvidence!.tests[0]!.summaries.map((s) => s.status), ['denied']);
@@ -467,7 +598,8 @@ describe('scorer v8: what the decisions rest on', () => {
     assert.equal(summary.traceEvidence.tests, records.size);
     assert.ok(summary.traceEvidence.acquisition.mcp > 0 && summary.traceEvidence.acquisition.bash === 1);
     assert.ok(summary.traceEvidence.toolStatuses.denied === 2 && summary.traceEvidence.toolStatuses.invalid === 1 && summary.traceEvidence.toolStatuses.missing === 1);
-    assert.ok(summary.automatic.evidence.traceClaims.contradictions > 0 && summary.automatic.evidence.traceClaims.retryMismatches === 1);
+    // s07RetryWrong, plus the four v14 rows that keep retry 1 attributed (avButItsTrace, avWithShape, avTraceErrors, avShowsRetry1).
+    assert.ok(summary.automatic.evidence.traceClaims.contradictions > 0 && summary.automatic.evidence.traceClaims.retryMismatches === 5);
     assert.notDeepEqual(summary.automatic.classification.exact, summary.automatic.acceptance.accepted);
     const md = renderSummary(summary);
     assert.match(md, /## Trace evidence acquisition/);
