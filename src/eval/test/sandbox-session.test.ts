@@ -166,6 +166,8 @@ describe('the sandbox spawner (fake launcher process)', () => {
     // The --flag=value spellings are checked as well.
     const config = JSON.stringify({ mcpServers: { 'test-detective': sandboxMcpServer(CONFIG, WS) } });
     assert.doesNotThrow(() => checkSpawnOptions(spawnOptions({ args: [`--mcp-config=${config}`, '--strict-mcp-config', '--permission-mode', 'dontAsk'] }), CONFIG, WS));
+    // eval live --output-diagnostics adds one flag; the spawner passes it on unchanged (no sandbox change).
+    assert.deepEqual(checkSpawnOptions(spawnOptions({ args: [...sdkArgs(), '--include-partial-messages'] }), CONFIG, WS).args.at(-1), '--include-partial-messages');
     assert.throws(() => checkSpawnOptions(spawnOptions({ args: [`--mcp-config=${config}`, '--mcp-config', config, '--strict-mcp-config', '--permission-mode', 'dontAsk'] }), CONFIG, WS), /exactly one/);
   });
 });

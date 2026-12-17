@@ -7,6 +7,18 @@ import { args, REPO_ROOT } from './helpers.ts';
 const options = (overrides = {}, env: Record<string, string | undefined> = { PATH: 'x' }) =>
   buildQueryOptions(args(overrides), REPO_ROOT, new AbortController(), env);
 
+describe('buildQueryOptions: partial messages (structured-output diagnostics) are opt-in', () => {
+  test('by default no includePartialMessages key exists; the opt-in adds exactly that one option', () => {
+    const plain = options();
+    assert.ok(!('includePartialMessages' in plain));
+    const { includePartialMessages, abortController: _a, ...rest } = options({ outputDiagnostics: true });
+    const { abortController: _b, ...base } = plain;
+    assert.equal(includePartialMessages, true);
+    assert.deepEqual(rest, base);
+    assert.ok(!('includePartialMessages' in options({ outputDiagnostics: false })));
+  });
+});
+
 describe('buildQueryOptions: permission surface', () => {
   test('only read-oriented built-in tools and Skill exist; edit, shell-variant, web and subagent tools do not', () => {
     const o = options();

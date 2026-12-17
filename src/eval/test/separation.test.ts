@@ -81,12 +81,17 @@ describe('module separation', () => {
     for (const module of ['score.ts', 'report.ts', 'runs.ts']) await visit(path.join(EVAL_DIR, module));
     const reached = [...seen].map((f) => path.relative(EVAL_DIR, f).split(path.sep).join('/'));
     assert.ok(reached.includes('truth.ts') && reached.includes('isolation.ts'), `import graph walked (${reached.join(', ')})`);
-    for (const forbidden of ['../agent/run.ts', '../agent/main.ts', '../agent/auth.ts', 'generate.ts', 'live.ts', 'main.ts', '../../evals/app/server.ts']) {
+    for (const forbidden of ['../agent/run.ts', '../agent/main.ts', '../agent/auth.ts', 'generate.ts', 'live.ts', 'main.ts', '../../evals/app/server.ts', 'output-diagnostics.ts']) {
       assert.ok(!reached.includes(forbidden), `scoring reaches ${forbidden}`);
     }
     for (const forbidden of ['@anthropic-ai/claude-agent-sdk', 'node:child_process', '@playwright/test', 'node:http', 'node:net']) {
       assert.ok(!bare.has(forbidden), `scoring imports ${forbidden} at runtime`);
     }
+  });
+
+  test('output-diagnostics.ts is pure: Node crypto and util only, no relative imports, nothing that runs or reads', async () => {
+    const source = await readFile(path.join(EVAL_DIR, 'output-diagnostics.ts'), 'utf8');
+    assert.deepEqual(importsOf(source).sort(), ['node:crypto', 'node:util']);
   });
 
   test('live.ts is the only evaluation module that loads the Agent SDK at runtime', async () => {

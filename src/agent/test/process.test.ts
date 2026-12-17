@@ -78,6 +78,31 @@ describe('real SDK: options become the intended Claude Code flags', () => {
     // investigate-failure is the only skill the Skill tool may run: no bare Skill, no other Skill(...) rule.
     assert.deepEqual(allowed.filter((t) => t.startsWith('Skill')), ['Skill(investigate-failure)'], allowed.join(','));
     assert.ok(!(flag(argv, '--disallowedTools') ?? '').split(',').includes('Skill'));
+    assert.ok(!argv.includes('--include-partial-messages'), 'partial messages are off by default');
+  });
+
+  test('outputDiagnostics becomes --include-partial-messages, and changes nothing else', async (t) => {
+    const argvFor = (overrides: Parameters<typeof args>[0]) =>
+      new Promise<string[]>((resolve) => {
+        let child: ChildProcess | undefined;
+        t.after(() => child?.kill('SIGKILL'));
+        const q = sdkQuery({
+          prompt: (async function* () {})(),
+          options: {
+            ...buildQueryOptions(args(overrides), REPO_ROOT, new AbortController(), {}),
+            spawnClaudeCodeProcess: (spawnOptions) => {
+              resolve(spawnOptions.args);
+              child = spawn(process.execPath, ['-e', HANG], { stdio: ['pipe', 'pipe', 'ignore'] });
+              return child as unknown as SpawnedProcess;
+            },
+          },
+        });
+        t.after(() => q.close());
+      });
+    const plain = await argvFor({});
+    const diagnostic = await argvFor({ outputDiagnostics: true });
+    assert.deepEqual(diagnostic.filter((a) => a !== '--include-partial-messages'), plain);
+    assert.equal(diagnostic.filter((a) => a === '--include-partial-messages').length, 1);
   });
 });
 

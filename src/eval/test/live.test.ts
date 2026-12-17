@@ -12,8 +12,9 @@ import type { QueryFn } from '../../agent/run.ts';
 import { args } from '../../agent/test/helpers.ts';
 import { SERVER_VERSION } from '../../mcp/server.ts';
 import { rulePath } from '../isolation.ts';
-import { EVAL_MAX_BUDGET_USD, LiveRefusal, parseLiveArgs, runLiveEvaluation, windowsShortPaths } from '../live.ts';
-import type { LiveDeps, LiveResult } from '../live.ts';
+import { EVAL_MAX_BUDGET_USD, LiveRefusal, OUTPUT_DIAGNOSTICS_FILE, parseLiveArgs, runLiveEvaluation, windowsShortPaths } from '../live.ts';
+import type { LiveDeps, LiveRequest, LiveResult } from '../live.ts';
+import type { OutputDiagnostics } from '../output-diagnostics.ts';
 import { loadRunManifest, OUTCOME_FILE, RESULT_FILE, RunOutcome, SCORE_FILE, ScoreConflictError, scoreRun, SUMMARY_JSON, SUMMARY_MD, TRANSCRIPT_FILE } from '../runs.ts';
 import { SCENARIOS_DIR } from '../scenarios.ts';
 import { sha256 } from '../snapshots.ts';
@@ -30,6 +31,11 @@ const base = await mkdtemp(path.join(tmpdir(), 'td-live-'));
 after(() => rm(base, { recursive: true, force: true }));
 const { snapshot, snapshotsRoot } = await goldenSnapshot(path.join(base, 'fixture'));
 const truthSha = sha256(await readFile(path.join(SCENARIOS_DIR, 'S02', 'truth.json')));
+const retryEvents = (await readFile(new URL('./fixtures/structured-output-retry.jsonl', import.meta.url), 'utf8'))
+  .split('\n')
+  .filter(Boolean)
+  .map((l) => JSON.parse(l))
+  .filter((m) => m.type !== 'system');
 
 type Setup = { deps: LiveDeps; calls: { n: number }; runsRoot: string; workParent: string };
 
@@ -451,6 +457,8 @@ describe('limits and single-scenario enforcement', () => {
       args: { filter: null, model: null, maxTurns: 20, timeoutMs: 120_000, maxBudgetUsd: 0.5, auth: 'subscription', json: false },
       runDir: null,
     });
+    const diagnostic = parseLiveArgs(['--scenario', 'S02', '--max-budget-usd', '0.5', '--output-diagnostics']);
+    assert.equal((diagnostic as { request: LiveRequest }).request.args.outputDiagnostics, true, '--output-diagnostics is the only way to request partial messages');
   });
 
   test('attempts of a different source cannot be mixed into a run', async (t) => {
@@ -468,6 +476,91 @@ describe('limits and single-scenario enforcement', () => {
     for (const argv of [['--scenario', 'S02'], ['--all', '--max-budget-usd', '1'], ['--scenario', 'S02', '--scenario', 'S04', '--max-budget-usd', '1'], ['--scenario', 'S02', '--max-budget-usd', '5']]) {
       await assert.rejects(cli(...argv), (e: { code: number; stderr: string }) => e.code === 2 && /^eval live: /.test(e.stderr), argv.join(' '));
     }
+  });
+});
+
+describe('structured-output diagnostics (R5 Increment 2)', () => {
+  // The correct S02 session with the real Claude Code 2.1.302 StructuredOutput retry (committed
+  // fixture) before its result, plus partial-message stream events for the rejected attempt. The
+  // fake stream yields the stream events in both modes; only the opt-in captures them, and neither
+  // writes them to the transcript.
+  const rejected = retryEvents[0].message.content[0];
+  const rejectedText = rejected.input.__unparsedToolInput.raw + 'x'.repeat(rejected.input.__unparsedToolInput.len - 2048);
+  const ev = (event: unknown) => ({ type: 'stream_event', parent_tool_use_id: null, uuid: 'u', session_id: 's', event });
+  const streamEvents = [
+    ev({ type: 'message_start', message: { id: retryEvents[0].message.id ?? 'msg_rejected' } }),
+    ev({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: rejected.id, name: 'StructuredOutput', input: {} } }),
+    ...Array.from({ length: Math.ceil(rejectedText.length / 500) }, (_, i) => ev({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: rejectedText.slice(i * 500, i * 500 + 500) } })),
+    ev({ type: 'content_block_stop', index: 0 }),
+    ev({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 777 } }),
+    ev({ type: 'message_stop' }),
+  ];
+  const withRetry: Variant = {
+    name: 'structuredOutputRetry',
+    about: 'correct diagnosis after one rejected StructuredOutput attempt, with partial-message events',
+    session: async (f) => {
+      const [first, ...rest] = (await VARIANTS.correct!.session(f)).messages as any[];
+      return { messages: [{ ...first, tools: [...first.tools, 'StructuredOutput'] }, ...rest.slice(0, -1), ...streamEvents, ...retryEvents, rest.at(-1)] };
+    },
+  };
+  const diagnostics = async (r: LiveResult) => JSON.parse(await readFile(path.join(r.runDir, r.evalId, OUTPUT_DIAGNOSTICS_FILE), 'utf8')) as OutputDiagnostics;
+
+  test('off by default: no partial-message option, no capture; the file still describes the attempts', async (t) => {
+    const r = await runLiveEvaluation(request(), (await setup(t, { variant: withRetry })).deps);
+    const { outcome, transcript } = await saved(r);
+    assert.ok(!('includePartialMessages' in outcome.preflight.session!));
+    assert.ok(!transcript!.some((m: { type: string }) => m.type === 'stream_event'), 'no stream event in the transcript');
+    const d = await diagnostics(r);
+    assert.equal(d.capture.requested, false);
+    assert.deepEqual(d.attempts.map((a) => [a.outcome, a.stream.status]), [['json_parse', 'not_requested'], ['accepted', 'not_requested']]);
+    assert.deepEqual(r.outputDiagnostics, d);
+  });
+
+  test('--output-diagnostics: captured and matched, never in the transcript; same options otherwise, same score', async (t) => {
+    const plain = await runLiveEvaluation(request(), (await setup(t, { variant: withRetry })).deps);
+    const r = await runLiveEvaluation(request({ outputDiagnostics: true }), (await setup(t, { variant: withRetry })).deps);
+    const { outcome, transcript } = await saved(r);
+    assert.equal(outcome.preflight.session!.includePartialMessages, true);
+    const paths = (o: RunOutcome) => o.configDifferences!.options.map((d) => d.path);
+    assert.deepEqual(paths(outcome), paths((await saved(plain)).outcome), 'baseline and evaluation get the option from the same args: no new difference');
+    assert.deepEqual(paths(outcome), ['cwd', 'mcpServers.test-detective.env', 'settings.permissions.deny']);
+    assert.ok(!transcript!.some((m: { type: string }) => m.type === 'stream_event'));
+    assert.equal(r.transcriptMessages, plain.transcriptMessages);
+    const d = await diagnostics(r);
+    assert.equal(d.capture.requested, true);
+    const s = d.attempts[0]!.stream;
+    assert.equal(s.status, 'matched');
+    if (s.status !== 'matched') return;
+    assert.deepEqual([s.receivedLength, s.outputTokens, s.hashScope], [rejectedText.length, 777, 'complete']);
+    const fileText = await readFile(path.join(r.runDir, r.evalId, OUTPUT_DIAGNOSTICS_FILE), 'utf8');
+    assert.ok(!fileText.includes(rejectedText.slice(0, 300)), 'no raw payload in the diagnostics file');
+    assert.ok(!fileText.includes('stream_event') && !fileText.includes('input_json_delta'), 'no stream events in the diagnostics file');
+    for (const key of ['category', 'reasons', 'checks', 'acceptance', 'audit', 'classification'] as const) assert.deepEqual(r.score![key], plain.score![key], key);
+  });
+
+  test('the diagnostics file changes no score: rescoring a copy without it is byte-identical', async (t) => {
+    const s = await setup(t, { variant: withRetry });
+    const r = await runLiveEvaluation(request({ outputDiagnostics: true }), s.deps);
+    const copy = path.join(path.dirname(s.runsRoot), 'copy');
+    await cp(r.runDir, copy, { recursive: true });
+    await rm(path.join(copy, r.evalId, OUTPUT_DIAGNOSTICS_FILE));
+    await rm(path.join(copy, r.evalId, SCORE_FILE));
+    await scoreRun(copy, { snapshotsRoot: s.deps.snapshotsRoot, scenariosRoot: SCENARIOS_DIR });
+    assert.equal(await readFile(path.join(copy, r.evalId, SCORE_FILE), 'utf8'), await readFile(path.join(r.runDir, r.evalId, SCORE_FILE), 'utf8'));
+  });
+
+  test('a malformed stream event never fails the investigation', async (t) => {
+    const broken: Variant = {
+      ...withRetry,
+      session: async (f) => {
+        const { messages } = await withRetry.session(f);
+        return { messages: [...messages.slice(0, 2), { type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 'x', delta: null } } as never, ...messages.slice(2)] };
+      },
+    };
+    const r = await runLiveEvaluation(request({ outputDiagnostics: true }), (await setup(t, { variant: broken })).deps);
+    assert.equal(r.result?.runStatus, 'completed');
+    assert.equal(r.score?.acceptance.status, 'accepted');
+    assert.equal(r.outputDiagnostics?.attempts[0]!.stream.status, 'matched');
   });
 });
 

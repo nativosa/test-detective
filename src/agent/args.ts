@@ -47,6 +47,11 @@ const CliArgs = z.strictObject({
     .nullable(),
   auth: z.enum(['subscription', 'api'], { error: '--auth must be "subscription" or "api"' }),
   json: z.boolean(),
+  /**
+   * Partial messages for structured-output diagnostics (`eval live --output-diagnostics` only; this
+   * parser never sets it). Absent means off, and the session options are unchanged.
+   */
+  outputDiagnostics: z.boolean().optional(),
 });
 export type CliArgs = z.infer<typeof CliArgs>;
 

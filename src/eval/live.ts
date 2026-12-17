@@ -20,6 +20,8 @@ import { defaultRepoState } from './generate.ts';
 import { adaptOptions, describeDifferences, evalQuery, leakMarkers, sessionOptions } from './isolation.ts';
 import type { IsolationContext } from './isolation.ts';
 import { EvalId, listEvaluations, loadRunManifest, OUTCOME_FILE, RESULT_FILE, reportRun, RUN_FILE, RunManifest, RunOutcome, scoreRun, serialize, TRANSCRIPT_FILE } from './runs.ts';
+import { structuredOutputDiagnostics, StructuredOutputCapture } from './output-diagnostics.ts';
+import type { OutputDiagnostics } from './output-diagnostics.ts';
 import { ScenarioId, SCENARIOS_DIR, scenarioDir, TRUTH_FILE } from './scenarios.ts';
 import type { ScoreRecord } from './score.ts';
 import { loadSnapshot, MANIFEST_FILE, sha256, SNAPSHOTS_DIR } from './snapshots.ts';
@@ -47,6 +49,8 @@ import type { SandboxOutcome, SandboxReady, SessionSeams } from './sandbox/sessi
 // With the real SDK this makes model requests on the user's account. Tests inject `query`.
 
 export const RUNS_DIR = fileURLToPath(new URL('../../evals/runs/', import.meta.url));
+/** Per evaluation, next to the transcript: output-diagnostics.ts's description of the StructuredOutput attempts. Not read by scoring. */
+export const OUTPUT_DIAGNOSTICS_FILE = 'output-diagnostics.json';
 /** Evaluation-specific ceiling, below the CLI's own --max-budget-usd limit (100). */
 export const EVAL_MAX_BUDGET_USD = 2;
 
@@ -66,7 +70,10 @@ No retries; there is no --all.
   --run <dir>             Add this attempt to an existing live run directory (default: a new run
                           under evals/runs/)
   --sandbox               Run Claude Code as the evaluation account at Low integrity (R4b). Refused
-                          until check --account and check --claude-init passed for the staged runtime`;
+                          until check --account and check --claude-init passed for the staged runtime
+  --output-diagnostics    Also request partial messages and capture the raw StructuredOutput input
+                          stream for ${OUTPUT_DIAGNOSTICS_FILE} (lengths, hash, error position,
+                          redacted excerpts; never the payload). Off by default`;
 
 export class LiveRefusal extends Error {
   constructor(message: string) {
@@ -97,6 +104,7 @@ export function parseLiveArgs(argv: string[]): { kind: 'run'; request: LiveReque
         auth: { type: 'string' },
         run: { type: 'string' },
         sandbox: { type: 'boolean' },
+        'output-diagnostics': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
@@ -123,7 +131,8 @@ export function parseLiveArgs(argv: string[]): { kind: 'run'; request: LiveReque
   } catch (error) {
     return { kind: 'error', message: (error as Error).message };
   }
-  return { kind: 'run', request: { scenarioId, args: parsed.args, runDir: (values.run as string | undefined) ?? null, ...(values.sandbox ? { sandbox: true } : {}) } };
+  const args = values['output-diagnostics'] ? { ...parsed.args, outputDiagnostics: true } : parsed.args;
+  return { kind: 'run', request: { scenarioId, args, runDir: (values.run as string | undefined) ?? null, ...(values.sandbox ? { sandbox: true } : {}) } };
 }
 
 /** Refuses a session without an explicit budget within the evaluation ceiling, or with a test filter. */
@@ -167,6 +176,8 @@ export type LiveResult = {
   outcome: RunOutcome;
   result: InvestigationResult | null;
   transcriptMessages: number;
+  /** What was written to OUTPUT_DIAGNOSTICS_FILE; null when no session ran or the diagnostics failed. */
+  outputDiagnostics: OutputDiagnostics | null;
   score: ScoreRecord | null;
   summaryMarkdown: string | null;
   scoreError: string | null;
@@ -208,6 +219,10 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
   let workspace: Workspace | null = null;
   let result: InvestigationResult | null = null;
   let transcriptMessages = 0;
+  let outputDiagnostics: OutputDiagnostics | null = null;
+  // Partial messages exist only with --output-diagnostics; their StructuredOutput input deltas go to
+  // this bounded capture and nowhere else (never the transcript).
+  const capture = args.outputDiagnostics === true ? new StructuredOutputCapture() : null;
   let phase: 'setup' | 'session' | 'after' = 'setup';
   // Sandbox sessions (R4b): the gate, the lock, the session log and the teardown result.
   const sandboxConfig = deps.sandbox?.config ?? DEFAULT_SANDBOX;
@@ -259,6 +274,7 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
     const transcriptFile = path.join(evalDir, TRANSCRIPT_FILE);
     await writeFile(transcriptFile, '');
     const record = (message: SDKMessage) => {
+      if (message.type === 'stream_event') return capture?.add(message);
       appendFileSync(transcriptFile, `${JSON.stringify(message)}\n`);
       transcriptMessages++;
     };
@@ -301,6 +317,18 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
     if (result) await writeFile(path.join(evalDir, RESULT_FILE), serialize(result));
   }
 
+  // Diagnostics of the StructuredOutput attempts, from the saved transcript (and the capture). Best
+  // effort: a failure here leaves the run, its outcome and its score exactly as they are.
+  if (phase !== 'setup') {
+    try {
+      const messages = (await readFile(path.join(evalDir, TRANSCRIPT_FILE), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as unknown);
+      outputDiagnostics = structuredOutputDiagnostics(messages, { capture, roots: outcome.workspace ? [outcome.workspace.root] : [] });
+      await writeFile(path.join(evalDir, OUTPUT_DIAGNOSTICS_FILE), serialize(outputDiagnostics), { flag: 'wx' });
+    } catch {
+      outputDiagnostics = null;
+    }
+  }
+
   // Offline scoring of the saved files. A scoring problem never loses the saved run.
   let score: ScoreRecord | null = null;
   let summaryMarkdown: string | null = null;
@@ -312,7 +340,7 @@ export async function runLiveEvaluation(request: LiveRequest, deps: LiveDeps): P
   } catch (error) {
     scoreError = message(error);
   }
-  return { runDir, evalId, outcome, result, transcriptMessages, score, summaryMarkdown, scoreError };
+  return { runDir, evalId, outcome, result, transcriptMessages, outputDiagnostics, score, summaryMarkdown, scoreError };
 }
 
 /** A new live run directory, or the next attempt number in an existing one. */

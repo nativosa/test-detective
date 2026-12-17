@@ -665,6 +665,72 @@ npm run eval -- live --scenario S02 --max-budget-usd 0.50 [--max-turns 30] [--ti
 
   In Git Bash, `npm run eval -- live … 2>&1 | tee live.log; echo "${PIPESTATUS[0]}"` keeps both (plain `$?` is `tee`'s status). Both forms were checked with a refused invocation (exit 2, no session).
 
+### Structured-output diagnostics (R5 Increment 2)
+
+```sh
+npm run eval -- diagnose --run <dir> [--json]                            # read-only, prints to stdout
+npm run eval -- live --scenario <id> --max-budget-usd <n> --output-diagnostics   # opt-in stream capture
+```
+
+**Why.** In 4 of the 6 R4b pilot sessions, and in 6 of the 14 earlier live runs, the first `StructuredOutput` call was rejected as invalid JSON and the retry was accepted. The rejected payload can't be inspected from a transcript. Claude Code 2.1.302 replaces a tool input it can't parse with `{__unparsedToolInput: {raw, len}}` before the SDK sees it:
+- `raw` is the input's first 2,048 characters;
+- `len` is its length, which the CLI's error text calls "bytes" but which is a JavaScript string length;
+- the rest is discarded inside the CLI.
+
+That truncation is Claude Code's, not test-detective's. `live.ts` writes every SDK message in full.
+
+**What every new run gets.** After the session, `live.ts` writes `output-diagnostics.json` from the saved transcript, best effort: a failure there leaves the run, its outcome and its score unchanged. For each top-level StructuredOutput attempt (at most 10, the rest counted) it records:
+- the outcome (`accepted`, `json_parse`, `schema`, `other_error`, `unrecognized_result`, `no_result`) and the CLI's error in fixed wording;
+- the three lengths, kept apart: `cliReportedLength` (the CLI's `len`), `availablePrefixLength` (what the transcript has, 2,048 at most) and, with the opt-in, the captured stream length;
+- a JSON prefix scan of what the transcript has: valid so far or the first invalid character, the open path (for example `.investigations[0].evidence[4].note`) and whether it ends inside a string;
+- string values that begin with encoded JSON (a nested value sent as a string);
+- the seconds since the previous tool result.
+
+Findings are split into `observed` (read from the messages or stream) and `inferred` (conclusions, such as "the failure lies in the characters the CLI did not keep").
+
+`diagnose` prints the same for any saved run, including runs saved before this change: from `output-diagnostics.json` when the run has one (it alone holds stream facts), otherwise computed from the transcript. It writes nothing.
+
+**The opt-in stream capture (`--output-diagnostics`).**
+- **How it is set.** It sets `CliArgs.outputDiagnostics`, which `buildQueryOptions` alone maps to `includePartialMessages: true`; the SDK then passes `--include-partial-messages` to Claude Code.
+  - The baseline and the evaluation options derive from the same args, so `configDifferences` gains nothing and scorer v14's setup validation is unaffected.
+  - The option appears in `preflight.session`.
+  - Without the flag the options are byte-identical to before (`config.test.ts`, `process.test.ts`). The sandbox spawner passes the extra flag on unchanged.
+- **What `live.ts` does with the stream.**
+  - `stream_event` messages go only to a bounded capture, `StructuredOutputCapture`. They are never written to `transcript.jsonl`. `runInvestigation` ignores them (`run.test.ts`).
+  - Only top-level `tool_use` blocks named `StructuredOutput` are kept. They are keyed by API message (`message_start`) and block index, so consecutive attempts can't mix, and attributed by tool-use ID. A tool-use ID seen twice is never attributed.
+  - Each block keeps at most 262,144 characters (`captureChars`, UTF-16 code units). The overflow is counted in the same unit.
+  - At most 10 blocks per session (`maxBlocks`); later blocks are only counted. The capture therefore retains at most about 2.6 million characters, and small deltas are joined as they arrive. The kept text is needed until the post-session comparison. It is released with the capture when the session's `runLiveEvaluation` call returns, and never written.
+  - Thinking, text, other tools and subagent events are dropped on arrival.
+  - Each API message's stop reason and `output_tokens` come from `message_delta`.
+- **Comparison with the CLI's wrapper:**
+  - `matched`: the stream has the CLI's length and contains its whole 2,048-character prefix. Equal lengths alone are never a match, and the rest of the stream is compared with nothing.
+  - `mismatched`: either test fails.
+  - `overflowed`: the capture hit its limit, so the hash is `partial`. A block without `content_block_stop` is also `partial`.
+  - `unavailable`: with a reason, for example `no_stream_block` or `capture_failed`.
+  - An accepted attempt is compared by parsed equality.
+- **Recorded from the stream:**
+  - the `JSON.parse` failure category, with V8's position only when V8 states one (otherwise `null`, never estimated); V8's message is never kept, because it sometimes quotes the input;
+  - the stream's own prefix scan;
+  - redacted excerpts: the error vicinity (±60 characters) and the tail (120).
+
+  The raw payload stays in memory and is never written.
+
+**Privacy (best effort, fixed patterns).** Excerpts (at most 3 per attempt, 120 characters each) are cut from text that was redacted as a whole first:
+- **What is redacted:**
+  - `key=value` and JSON `"key": "value"` pairs (also in an encoded string, and a value cut off at the end) for password, token, secret, API key, authorization, credential, cookie and session keys;
+  - `sk-ant-…`, `Bearer …`, and base64 or hex runs of 40 characters or more;
+  - home folders → `<home>`, and the workspace root in any escaping of its separators → `<workspace>`.
+- **Escaping:** control, line-separator and bidi characters are escaped.
+- **Omitted excerpts:** an excerpt is left out (`omittedExcerpts`, reason `unsafe`) when a sensitive word remains outside a redaction. A token cut off at the end of the text is masked.
+- **Keys:** model-generated keys in paths are shown only when they are plain identifiers of up to 40 characters, otherwise as `<key>`.
+- **CLI errors:** the 200-character payload excerpt in the CLI's error is never kept. Schema errors keep the instance path and validator message, with quoted and parenthesized values removed. Other errors keep only their error class and length.
+- **Over-redaction:** the long-run rule also hides harmless text, such as long artifact path segments (`[redacted].md`).
+- **Storage:** the file lives only in the gitignored run folder, next to the transcript (which already holds the full accepted report). It measured 1–4 KB over the historical and synthetic checks, and is bounded by the limits in `OUTPUT_DIAGNOSTIC_LIMITS` (recorded in each file).
+
+**Not established offline.** The synthetic tests (`output-diagnostics.test.ts`, `live.test.ts`) can't show that a real Claude Code 2.1.302 session emits complete `input_json_delta` events for StructuredOutput, or that `--include-partial-messages` leaves the session otherwise unchanged. Only a controlled live run with `--output-diagnostics` can. The stream comparison is designed to show that: `matched`, `mismatched` or `unavailable`.
+
+**Historical runs (diagnose, read-only).** Over the 21 saved live runs, all 10 rejected first attempts are `json_parse`, cut by Claude Code at 2,048 characters, with a kept prefix that is valid JSON so far. All 10 retries were accepted.
+
 ## Saved runs (input to `score` and `report`)
 
 ```sh
@@ -684,7 +750,9 @@ Both commands are offline: they read saved files, the current `truth.json` files
   <evalId>/             one session; evalId = <scenarioId>-<NN>, e.g. S02-01 (NN = attempt)
     outcome.json        RunOutcome, written by the harness (required)
     result.json         the InvestigationResult that runInvestigation returned (when harness.status is session_finished)
-    transcript.jsonl    every SDK message the session yielded, one JSON object per line (when a session started)
+    transcript.jsonl    every SDK message the session yielded, one JSON object per line (when a session started);
+                        never partial-message stream events (see "Structured-output diagnostics")
+    output-diagnostics.json  the StructuredOutput attempts, described (runs saved since R5 Increment 2; not read by score or report)
     score.json          ScoreRecord, written by score; never silently replaced (see "Ground truth versions")
     score-history/      earlier score.json files archived by score --rescore
 ```

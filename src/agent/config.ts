@@ -132,6 +132,9 @@ export function buildQueryOptions(args: CliArgs, repoRoot: string, abortControll
     ...(args.maxBudgetUsd !== null ? { maxBudgetUsd: args.maxBudgetUsd } : {}),
     ...(args.model !== null ? { model: args.model } : {}),
     outputFormat: { type: 'json_schema', schema: modelReportJsonSchema() },
+    // Opt-in only (eval live --output-diagnostics): the raw stream events, so a rejected
+    // StructuredOutput input can be seen beyond the 2,048 characters Claude Code keeps.
+    ...(args.outputDiagnostics === true ? { includePartialMessages: true } : {}),
     systemPrompt: { type: 'preset', preset: 'claude_code', append: SYSTEM_APPEND },
     env: subprocessEnv(env),
   };

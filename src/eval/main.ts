@@ -1,11 +1,14 @@
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { runControl } from './control.ts';
 import { generateSnapshot } from './generate.ts';
 import type { GenerateOutcome } from './generate.ts';
-import { LIVE_USAGE, parseLiveArgs, runLiveEvaluation } from './live.ts';
-import { reportCombined, reportRun, scoreRun } from './runs.ts';
+import { LIVE_USAGE, OUTPUT_DIAGNOSTICS_FILE, parseLiveArgs, runLiveEvaluation } from './live.ts';
+import { renderOutputDiagnostics, structuredOutputDiagnostics } from './output-diagnostics.ts';
+import type { OutputDiagnostics } from './output-diagnostics.ts';
+import { listEvaluations, OUTCOME_FILE, reportCombined, reportRun, scoreRun, TRANSCRIPT_FILE } from './runs.ts';
 import type { ScoreRecord } from './score.ts';
 
 // Evaluation CLI (`npm run eval -- <command>`). Wiring only. Output goes to stdout; errors to stderr.
@@ -18,6 +21,7 @@ const USAGE = `Usage:
   npm run eval -- score --run <dir> [--snapshots <dir>] [--scenarios <dir>] [--rescore]
   npm run eval -- report --run <dir>
   npm run eval -- report --run <dir> --run <dir> [...] --out <dir>
+  npm run eval -- diagnose --run <dir> [--json]
   npm run eval -- live --scenario <id> --max-budget-usd <n> [...]   REAL MODEL REQUESTS; run "live --help"
 
 generate   Run one scenario's spec with Playwright against the local fixture app and store the
@@ -41,7 +45,13 @@ score      Score every saved evaluation in a run directory against its truth.jso
 report     Aggregate the score files (and review.json, if present) into summary.json and summary.md.
   --run <dir>         Saved run directory, already scored. Repeat it to combine several runs.
   --out <dir>         Required with several runs: a separate directory for the combined summary
-                      (its name is the summary's ID). The source runs are only read.`;
+                      (its name is the summary's ID). The source runs are only read.
+
+diagnose   Describe each evaluation's StructuredOutput attempts: outcome, the CLI's length and kept
+           prefix, where a rejected input stops being valid JSON, and stream facts when the run
+           captured them (${OUTPUT_DIAGNOSTICS_FILE}). Read-only: writes nothing, prints to stdout.
+  --run <dir>         Saved run directory
+  --json              Print the diagnostics as JSON instead of Markdown`;
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url)).replace(/[\\/]$/, '');
 
@@ -61,6 +71,7 @@ try {
       snapshots: { type: 'string' },
       scenarios: { type: 'string' },
       rescore: { type: 'boolean' },
+      json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -115,8 +126,48 @@ if (command === 'generate') {
     console.error(`eval ${command}: ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
   }
+} else if (command === 'diagnose') {
+  const runs = values.run ?? [];
+  if (runs.length !== 1 || values.out !== undefined || values.snapshots || values.scenarios || values.rescore) usageError('diagnose takes exactly one --run and optionally --json');
+  try {
+    console.log(await diagnose(path.resolve(runs[0]!), values.json === true));
+  } catch (error) {
+    console.error(`eval diagnose: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
 } else {
-  usageError('expected one command: generate, control, score or report');
+  usageError('expected one command: generate, control, score, report or diagnose');
+}
+
+/**
+ * Each evaluation's structured-output diagnostics: the saved file when the run has one (it alone holds
+ * stream facts), else computed from the transcript. Reads only.
+ */
+async function diagnose(runDir: string, json: boolean): Promise<string> {
+  const all: { evalId: string; source: 'saved' | 'transcript'; diagnostics: OutputDiagnostics }[] = [];
+  const missing: string[] = [];
+  for (const evalId of await listEvaluations(runDir)) {
+    const dir = path.join(runDir, evalId);
+    const saved = await readFile(path.join(dir, OUTPUT_DIAGNOSTICS_FILE), 'utf8').then((t) => JSON.parse(t) as OutputDiagnostics, () => null);
+    if (saved) {
+      all.push({ evalId, source: 'saved', diagnostics: saved });
+      continue;
+    }
+    const transcript = await readFile(path.join(dir, TRANSCRIPT_FILE), 'utf8').catch(() => null);
+    if (transcript === null) {
+      missing.push(evalId);
+      continue;
+    }
+    const outcome = await readFile(path.join(dir, OUTCOME_FILE), 'utf8').then((t) => JSON.parse(t) as { workspace?: { root?: unknown } | null }, () => null);
+    const root = typeof outcome?.workspace?.root === 'string' ? [outcome.workspace.root] : [];
+    const messages = transcript.split('\n').filter(Boolean).map((l) => JSON.parse(l) as unknown);
+    all.push({ evalId, source: 'transcript', diagnostics: structuredOutputDiagnostics(messages, { roots: root }) });
+  }
+  if (json) return JSON.stringify({ runDir, evaluations: all, withoutTranscript: missing }, null, 2);
+  const out = [`# eval diagnose: ${all.length} evaluation(s) in ${runDir}`, ''];
+  for (const e of all) out.push(renderOutputDiagnostics(`${e.evalId} (${e.source === 'saved' ? OUTPUT_DIAGNOSTICS_FILE : 'computed from the transcript'})`, e.diagnostics), '');
+  if (missing.length > 0) out.push(`No transcript: ${missing.join(', ')}`);
+  return out.join('\n');
 }
 
 function usageError(message: string): never {
@@ -204,6 +255,9 @@ async function live(argv: string[]): Promise<never> {
       usage
         ? `- Usage: ${usage.numTurns ?? '?'} turns, ${usage.inputTokens ?? '?'} in / ${usage.outputTokens ?? '?'} out tokens, ${(usage.durationMs / 1000).toFixed(1)}s, ` +
           `estimated $${usage.estimatedUsageCostUsd ?? '?'} (SDK estimate, not a charge), ${r.result!.observed.permissionDenials.length} permission denial(s)`
+        : null,
+      r.outputDiagnostics
+        ? `- StructuredOutput: ${r.outputDiagnostics.summary.attempts} attempt(s), ${r.outputDiagnostics.summary.rejected} rejected, ${r.outputDiagnostics.summary.truncatedByCli} cut by Claude Code; stream capture ${r.outputDiagnostics.capture.requested ? (r.outputDiagnostics.capture.failure ? 'failed' : 'on') : 'off'} (${OUTPUT_DIAGNOSTICS_FILE})`
         : null,
       r.score ? `- Score: ${r.score.category}, acceptance ${r.score.acceptance.status}` : `- Score: not computed (${r.scoreError})`,
       '',

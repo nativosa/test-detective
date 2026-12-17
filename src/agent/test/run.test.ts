@@ -61,6 +61,16 @@ describe('runInvestigation: successful sessions', () => {
     assert.equal(state.closed, 1, 'the session is closed after the result');
   });
 
+  test('partial-message stream events (outputDiagnostics) are ignored: the result is the same as without them', async () => {
+    const plain = investigatedStream([CHECKBOXES]);
+    const event = (e: Record<string, unknown>) => ({ type: 'stream_event', parent_tool_use_id: null, uuid: 'u', session_id: 's', event: e }) as unknown as (typeof plain)[number];
+    const withEvents = plain.flatMap((m, i) => (i === 0 ? [m] : [event({ type: 'message_start', message: { id: `m${i}` } }), event({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"x' } }), event({ type: 'message_stop' }), m]));
+    const a = await run({ messages: plain }, { filter: 'checkboxes' });
+    const b = await run({ messages: withEvents }, { filter: 'checkboxes', outputDiagnostics: true });
+    const strip = (r: typeof a.result) => ({ ...r, usage: { ...r.usage, durationMs: 0 } });
+    assert.deepEqual(strip(b.result), strip(a.result));
+  });
+
   test('auth and usage facts are recorded without secrets; apiKeySource comes from the stream; cost is the SDK estimate', async () => {
     const { result } = await run({ messages: investigatedStream([CHECKBOXES]) });
     assert.deepEqual(result.observed.auth, {
