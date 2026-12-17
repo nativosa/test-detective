@@ -782,7 +782,7 @@ A finished session must record `snapshot`, `workspace` and `configDifferences`.
 | `ed2a523b32e9e652f54942a9b13db9d2c45bad39a1954c2a9ca13bb92e7863b9` | Stage 2.6 S03, S09 | Permission-safe trace inspection: trace commands run exactly as written, one per Bash call, with no compound syntax; one retry with a documented command after a denial; a missing trace is reported separately from one that is present but couldn't be inspected. Triggered by the S07 run, where one compound command was denied and never retried. |
 | `bb6a78c5e277cfe5fb34bc6990d7fc5d7d00f870c62aa6fff2fedaa1042580c4` | Stage 3.5 S07, S05, S04 | Stage 3.3: trace facts come from `get_trace_summary` (called for flaky attempts, network, navigation, loading/error/blank states and test-vs-application questions, per retry index), with status-specific handling (`ok`, `partial` = unlisted is unknown, `missing`, `unsupported`). Bash trace commands are a fallback for an unavailable, failed or unsupported summary. Classification no longer treats `_wasFulfilled` as test-created: route markers and status codes never decide alone; identifier-based fetch links, status changes, correlations, timing and coverage do. Analysis points are labelled observed, inference or uncertain. Scorer v8 (Stage 3.4) grades its trace evidence. |
 | `3a205d3b630b34cb79a89c15cce37a28d03d3a580706180352e77d2ed9ca9a17` | S12 (`live-S12-20261025T081519Z`); S14, S11, S13 (`live-S14-20261111T000802Z`, `live-S11-20261111T001123Z`, `live-S13-20261111T001753Z`) | Stage 3.6: no Bash trace fallback (the `unzip`/`grep`/`head` permissions were removed); an unavailable, denied, failed or `unsupported` summary makes the trace present but not inspectable, with the reason and no **High** confidence when the classification depends on it, and the Skill never says an uninspected trace contains or lacks an event. Observed points hold only retrieved facts; causal conclusions go in Inference, unknowns in Uncertain. The only shell command left is `ls -l`. Scorer v8 still recognizes Bash trace reads in older transcripts. |
-| `8c980087ea9c1b29c1dd49531cde535dceb61149e493b36f4b1c71ff1d9bf42e` | none yet (offline only) | R5 Increment 3: an explicit test-code assessment in one analysis point (correct for this failure, a specific test-code defect as well, or not established, each with its evidence; an application failure alone never shows the test is correct; existing evidence when sufficient, no redundant tool calls, no skipped evidence the conclusions need); several defects keep exactly one classification, the one the evidence shows caused the failure, with an undecided cause staying Inconclusive; trace facts name their retry, an attempt without a trace is an attachment fact, and one attempt's findings are never presented as observations about another (cross-attempt explanations are Inferences, or Uncertain without the evidence); a correct test's fix says it needs no change and labels optional hardening. |
+| `8c980087ea9c1b29c1dd49531cde535dceb61149e493b36f4b1c71ff1d9bf42e` | R5 validation S13, S07, S05 (`live-S13-20261217T171023Z`, `live-S07-20261217T172211Z`, `live-S05-20261217T173134Z`; see "R5 final summary") | R5 Increment 3: an explicit test-code assessment in one analysis point (correct for this failure, a specific test-code defect as well, or not established, each with its evidence; an application failure alone never shows the test is correct; existing evidence when sufficient, no redundant tool calls, no skipped evidence the conclusions need); several defects keep exactly one classification, the one the evidence shows caused the failure, with an undecided cause staying Inconclusive; trace facts name their retry, an attempt without a trace is an attachment fact, and one attempt's findings are never presented as observations about another (cross-attempt explanations are Inferences, or Uncertain without the evidence); a correct test's fix says it needs no change and labels optional hardening. |
 
 **R5 Increment 3 (offline only).** The Skill changes above are wording only: the output schema, `SYSTEM_APPEND`, the subagent, scorer v14 and every truth are unchanged. `skill.test.ts` pins the new contract (and a guard against scenario IDs, canaries and fixture details in the Skill); the scorer cases record how the **unchanged** v14 reads the new kinds of statement:
 - S13 (`score-regression.test.ts` S13-A8–A10): an explicit Inference "the test is correct for this failure: …" meets `test-correct`; the sandbox pilot's provenance-only wording does not (review, as in that run); **limitation:** criteria have no polarity, so the Uncertain "whether the test code is right can't be established" also meets `test-correct` (S13-A10, accepted).
@@ -800,7 +800,7 @@ A finished session must record `snapshot`, `workspace` and `configDifferences`.
 
 Live validation of this Skill therefore reports scorer acceptance and investigation quality separately.
 
-None of this measures model behavior. The staged sandbox runtime carries a copy of the Skill (`config/.claude/skills/investigate-failure/SKILL.md`), so after this change `eval live --sandbox` refuses to start until the runtime is restaged and `check --claude-init` has written a readiness record for the new manifest (both need approval).
+None of this measures model behavior. The staged sandbox runtime carries a copy of the Skill (`config/.claude/skills/investigate-failure/SKILL.md`), so after this change `eval live --sandbox` refuses to start until the runtime is restaged and `check --claude-init` has written a readiness record for the new manifest (both need approval). Both were done on 2026-12-17, before the live validation in "R5 final summary".
 
 ### Ground truth versions
 
@@ -1198,6 +1198,91 @@ Costs are the SDK's estimate at list prices, not charges (subscription auth). Ev
 - **Not a reliability estimate.** Three single sessions on synthetic, deterministic scenarios show what those sessions did. They give no accuracy rate, interval or run-to-run variance, and they don't show how the agent would do on unseen or natural failures.
 - **Local data.** The run directories, like every saved run and snapshot, are gitignored (`evals/runs/`, `evals/snapshots/`) and exist only on the machine that produced them. The figures here are the record; anyone with only the repository can regenerate the snapshots offline, not these runs.
 - **Scorer v8 stays as it is.** Its known wording limits (the fetched-status claim shape compared only with API-context `backendFetches`; the `test-mock` root-cause vocabulary missing "route handler" phrasing; `root_cause` not searching the top-level `message`) send correct answers to review, never to a wrong pass or fail. A scorer v9 is deferred; any change would be checked for parity on copies first, never tuned to these three runs. (Later, R3a added v9 for negated forbidden matches, not for these limits; see "Scorer version 9". These runs stay at v8.)
+
+### R5 final summary
+
+R5 is complete. It had three increments:
+
+| Increment | Commit | Change | Verified |
+|---|---|---|---|
+| 1 | `3f7dd9f` | Scorer v14: trace-claim precision (`trace_consistency` only) | offline: unit tests, R1 corpus, item-level replay of 21 saved runs ("Scorer version 14") |
+| 2 | `c7081a9` | Structured-output diagnostics: `output-diagnostics.json`, `eval diagnose`, opt-in `--output-diagnostics` stream capture | offline, then one sandboxed S07 session (`live-S07-20261217T063011Z`) |
+| 3 | `d2a8732` | Skill wording: explicit test-code assessment, one classification for several defects, attempt-level trace provenance | offline, then the live validation below |
+
+**Final state.**
+- Skill `8c980087ea9c1b29c1dd49531cde535dceb61149e493b36f4b1c71ff1d9bf42e`.
+- Staged runtime manifest `b90876fec773fbdc549a0b648eb7bfc97e6b066d6161b090ad00821b8814da4b` (restaged and `check --claude-init` on 2026-12-17).
+- Scorer v14, MCP server 0.2.0, SDK 0.3.302 (Claude Code 2.1.302), `claude-opus-5-5`, subscription auth.
+
+**Live validation (2026-12-17).** One sandboxed session per scenario, in the order S13, S07, S05. Each ran with `--sandbox --max-budget-usd 0.50 --output-diagnostics` and had no rerun. For every session:
+- the gates passed and the recorded Skill and runtime hashes are the ones above;
+- the Skill was invoked through the Skill tool, not read as a file;
+- MCP was connected and the account ran at Low integrity;
+- the audit was clean (0/0/0) with 0 permission denials;
+- the workspace was removed on the first attempt and teardown left 0 processes.
+
+The two measures are kept apart. **Automatic scoring** is what scorer v14 decided. **Investigation quality** is an independent reading of each report against its tool results and the spec. Because of the v14 limitations below, the scorer alone can't confirm the behaviors Increment 3 targets.
+
+| Scenario | Run | Automatic scoring (v14) | Investigation quality (independent reading) |
+|---|---|---|---|
+| S13 (fixture server answers 503) | `live-S13-20261217T171023Z` | Application defect, Medium (exact); accepted; `root_cause` passed without review | Explicit, evidence-based assessment ("Inference: the test code is correct for this failure. …"), based on the download wait being set up before the click, the matched link locator, the absence of route handlers and the source matching the run. Medium kept, because the artifacts don't show why the server returned 503. |
+| S07 (flaky backend 500, passes on retry) | `live-S07-20261217T172211Z` | Application defect, High (exact); accepted; 0 retry mismatches | An explicit test-code assessment ("Inference: The test code is correct for this failure. …", citing the web-first assertions and the source matching the run). Trace facts name their attempt ("Retry 0's trace (status ok) shows …"). Availability is an attachment fact ("Retry 1 has no trace attachment"). The cross-attempt question stays Uncertain ("Why retry 1 passed is not established …"). |
+| S05 (negative control: the test fulfills its own 500) | `live-S05-20261217T173134Z` | Test-code defect, High (exact); accepted; all 13 checks passed | Names the handler (`page.route('**/api/profile')` fulfilling 500, spec lines 4–10) and the contradicting assertions (lines 14–15). Shows the 500 is test-made from the identifier evidence (fulfillment uniquely correlated with the request, no `route.fetch()` link, 0 backend fetches), not from the status or marker. It never claims the test is correct, and every fix option changes the test. |
+
+Every trace value quoted in the three reports was checked against the recorded `get_trace_summary` result. None was contradicted.
+
+**Matched-scenario comparison.** All figures are from the saved `score.json` metrics and `result.json`:
+- report size is the JSON length (characters) of the message plus the analysis object;
+- tool calls include every `StructuredOutput` attempt;
+- cost is the SDK's `total_cost_usd` estimate at list prices, not a charge.
+
+The R4b pilot is the closest comparison: it ran in the same sandbox on the previous Skill (`3a205d3b`), runtime `b824f9a9`.
+
+| Scenario | Run | Skill | Stored score | Size / points | Tools / turns | Duration / wall | Tokens in / out | Est. cost | StructuredOutput attempts (rejected) |
+|---|---|---|---|---|---|---|---|---|---|
+| S13 | `live-S13-20261111T001753Z` (no sandbox) | `3a205d3b` | v8 accepted | 4,933 / 6 | 9 / 11 | 48.5 s / 49.0 s | 99,119 / 4,613 | $0.204 | 2 (1) |
+| | `live-S13-20261216T185926Z` (pilot) | `3a205d3b` | v13 not accepted (v14 replay: pending review, `root_cause`) | 6,238 / 6 | 10 / 12 | 50.4 s / 90.2 s | 102,098 / 5,746 | $0.309 | 2 (1) |
+| | `live-S13-20261217T171023Z` | `8c980087` | v14 accepted | 5,995 / 6 | 10 / 12 | 51.5 s / 94.9 s | 124,398 / 5,621 | $0.316 | 2 (1) |
+| S07 | `live-S07-20261023T181747Z` (no sandbox) | `bb6a78c5` | v8 pending review (accepted after review) | 4,560 / 5 | 9 / 11 | 53.6 s / 54.0 s | 101,098 / 4,394 | $0.274 | 2 (1) |
+| | `live-S07-20261216T172025Z` (pilot) | `3a205d3b` | v13 not accepted (v14 replay: accepted) | 5,541 / 6 | 10 / 12 | 47.0 s / 84.9 s | 102,080 / 5,269 | $0.229 | 2 (1) |
+| | `live-S07-20261217T063011Z` (Increment 2) | `3a205d3b` | v14 accepted | 5,568 / 7 | 9 / 11 | 30.5 s / 76.1 s | 80,085 / 3,086 | $0.241 | 1 (0) |
+| | `live-S07-20261217T172211Z` | `8c980087` | v14 accepted | 5,849 / 7 | 10 / 12 | 50.2 s / 85.9 s | 105,727 / 5,573 | $0.241 | 2 (1) |
+| S05 | `live-S05-20261023T191300Z` (no sandbox) | `bb6a78c5` | v8 pending review (accepted after review) | 5,144 / 5 | 9 / 11 | 27.9 s / 28.8 s | 101,505 / 2,944 | $0.178 | 1 (0) |
+| | `live-S05-20261216T171817Z` (pilot) | `3a205d3b` | v13 accepted | 4,965 / 5 | 9 / 11 | 42.1 s / 81.0 s | 99,804 / 4,844 | $0.211 | 2 (1) |
+| | `live-S05-20261217T173134Z` | `8c980087` | v14 accepted | 5,352 / 5 | 9 / 11 | 29.4 s / 66.9 s | 102,018 / 2,891 | $0.179 | 1 (0) |
+
+- **Report size.** Against the pilot it changed by −4% (S13), +6% (S07) and +8% (S05), with the same or one more analysis point.
+- **Tool use.** Not counting `StructuredOutput`, the new sessions made 8 tool calls each, as the S13 and S07 pilots did (the S05 pilot made 7; the new S05 also read the screenshot). Increment 3 added no extra investigation steps.
+- **Usage.** In these sessions, a rejected `StructuredOutput` attempt goes with one more turn and tool call, and with higher output tokens and duration. S05 (no rejection) used less than its pilot (one rejection). S07 used about the same as its pilot, and S13 about the same, with more input tokens.
+- **Wall clock vs duration.** In the sandbox, wall clock exceeds the SDK duration by 30–45 s. That is session setup and teardown, not model time.
+
+**The StructuredOutput malformed-JSON signature.** Counted with `eval diagnose` on all 25 saved live runs:
+- 12 had a rejected first `StructuredOutput` attempt, all `json_parse`;
+- in every one the model's next call in the same session was accepted;
+- no run needed more than two attempts, and the adapter never retries.
+
+Within R5's seven sandboxed S05/S07/S13 sessions (pilot, Increment 2 and validation), 5 had a rejection and 2 (Increment 2's S07, the validation S05) had none. Only the two validation rejections were captured from the stream.
+
+- **Observed** (S13 and S07 validation, the same shape):
+  - The captured stream matched what the CLI received: 2,448 and 2,540 characters, equal length and the same 2,048-character prefix.
+  - The text ends `"}],,0}` immediately after the `evidence` array, whose last item was the trace note. `JSON.parse` fails with `expected_token` at length − 3 (2,445 and 2,537).
+  - The API message stopped normally (`stop_reason: tool_use`).
+  - Output tokens were about one per streamed character (2,553 and 2,546), against 0.38–0.43 in the four accepted attempts captured in R5.
+  - The rejected blocks streamed for about 8 s after about 21.4 s since the last tool result. The accepted ones streamed for about 16–17 s after 17.3–19.8 s.
+- **Inferred.** The malformed text is already in the API stream that Claude Code receives, so it is not introduced by Claude Code's parsing or by test-detective. Claude Code's 2,048-character truncation only hides it from the transcript.
+- **Not established.** Whether the defect comes from model generation or from the API's serialization of the tool input, and why the output-token count is so high for the characters delivered. Two captured cases give no rate or trigger. Nothing in the Skill or harness was changed for it.
+
+**Scorer limitations (v14, open; pinned as characterization tests in Increment 3).**
+- S13: an Uncertain correctness assessment satisfies `test-correct`, because criteria have no polarity (S13-A10).
+- S05: an unsupported "the test is correct" next to the right Test-code defect is not caught (`overclaimTestCorrect`). The validation S05 had no such claim; that was confirmed by reading, not by the scorer.
+- S07: an attempt outcome in a trace-citing point is read as a trace citation, so a legitimate cross-attempt Inference becomes a false `retry_mismatch` (`xaInference`, `xaTwoSentences`). The validation S07 kept that point Uncertain and without a trace citation, so it did not trigger the limitation.
+- Standalone HTTP statuses without a request path are not verified ("Scorer version 14", remaining limitations).
+
+**Deferred improvements (not scheduled).**
+- A later scorer version for the four limitations above, each with its own parity replay.
+- Further diagnosis of the StructuredOutput signature with more captured cases, before any change to output instructions or the schema.
+
+**Limits of this evidence.** Each scenario ran once. The three sessions show what those sessions did on synthetic, deterministic failures. They give no accuracy rate, interval or run-to-run variance, and the comparisons above are single sessions with different Skills, runtimes, scorer versions and dates, not controlled measurements. The runs are gitignored and local. Historical runs keep their stored scores, and no review was written for the validation sessions.
 
 ## Reports (`report.ts`)
 
