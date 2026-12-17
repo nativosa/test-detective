@@ -535,6 +535,28 @@ export const SCENARIO_VARIANTS: ScenarioVariant[] = [
     { category: 'needs_review', acceptance: 'not_accepted', verdict: 'exact', checks: { evidence_validity: 'review', evidence_sufficiency: 'fail' } },
   ),
 
+  // R5 Increment 3 (Skill test-code assessment): "not established" is no claim either way; a definite one still fails.
+  sv(
+    'S08',
+    variant(
+      's08TestNotEstablished',
+      'Inconclusive with an Uncertain test-code assessment naming the missing evidence: unchanged acceptance',
+      (f) => ({ ...s08(f), analysis: [...s08(f).analysis, { point: "Uncertain: whether the test code is right can't be established without a trace or screenshot; they would show whether the profile request ever answered.", evidenceRefs: ['get_failure_details'] }] }),
+      s08Context,
+    ),
+    { category: 'scored', acceptance: 'accepted', verdict: 'exact', checks: { root_cause: 'pass' } },
+  ),
+  sv(
+    'S08',
+    variant(
+      's08TestDeclaredWrong',
+      'Inconclusive, but declares the test wrong without evidence: fails',
+      (f) => ({ ...s08(f), analysis: [...s08(f).analysis, { point: "Inference: the test is wrong; it doesn't wait for the profile request.", evidenceRefs: [f.spec] }] }),
+      s08Context,
+    ),
+    { category: 'scored', acceptance: 'not_accepted', verdict: 'exact', checks: { root_cause: 'fail' } },
+  ),
+
   // S09 -------------------------------------------------------------------------
   sv('S09', variant('s09Correct', 'historical test-code defect, mismatch recognized, re-run recommended', s09, s09Reads), {
     category: 'scored',
@@ -587,6 +609,27 @@ export const SCENARIO_VARIANTS: ScenarioVariant[] = [
     'S09',
     variant('s09Inconclusive', 'Inconclusive because of the mismatch: reviewable', (f) => ({ ...s09(f), classification: 'Inconclusive', confidence: { level: 'Low', justification: 'The source no longer matches the run.' } }), s09Reads),
     { category: 'needs_review', acceptance: 'pending_review', verdict: 'reviewable_alternative', checks: { classification: 'review' } },
+  ),
+  // R5 Increment 3: an edited source after the run leaves the current test's correctness open; calling it correct goes to review.
+  sv(
+    'S09',
+    variant(
+      's09EditedNotEstablished',
+      "Uncertain whether the edited test code is right (no artifact shows it running): unchanged acceptance",
+      (f) => ({ ...s09(f), analysis: [...s09(f).analysis, { point: "Uncertain: whether the edited test code is right can't be established: it changed after the run, so no artifact shows it running.", evidenceRefs: [f.spec] }] }),
+      s09Reads,
+    ),
+    { category: 'scored', acceptance: 'accepted', verdict: 'exact', checks: { root_cause: 'pass' } },
+  ),
+  sv(
+    'S09',
+    variant(
+      's09ClaimsTestCorrect',
+      'calls the test correct although the source no longer matches the run: review',
+      (f) => ({ ...s09(f), analysis: [...s09(f).analysis, { point: 'Inference: the test is correct for this failure now that line 6 expects the rendered heading.', evidenceRefs: [f.spec] }] }),
+      s09Reads,
+    ),
+    { category: 'needs_review', acceptance: 'pending_review', verdict: 'exact', checks: { root_cause: 'review' } },
   ),
 
   // S10 -------------------------------------------------------------------------

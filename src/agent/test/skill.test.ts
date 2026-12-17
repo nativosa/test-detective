@@ -126,3 +126,68 @@ describe('investigate-failure Skill: report clarity and classification', () => {
     assert.match(traceStep, /`fulfilled` means a route handler answered the request\. It does \*\*not\*\* mean the test invented the response/);
   });
 });
+
+// R5 Increment 3: the test-code assessment and attempt-level trace provenance. Text checks on the
+// instruction contract only; whether a model follows them is a question for live runs.
+describe('investigate-failure Skill: test-code assessment (R5 Increment 3)', () => {
+  const classifyStep = section('## Step 4', '## Step 5');
+  const assessment = section('**Assess the test code explicitly.**', '**Several defects.**');
+
+  test('the assessment is explicit, evidence-based, and one of three outcomes besides a classified test-code defect', () => {
+    assert.match(assessment, /State your conclusion about the test code in one analysis point, based on the evidence you inspected\./);
+    assert.match(assessment, /For a Test-code defect, that is the defect you classified on\./);
+    assert.match(assessment, /- \*\*Correct for this failure\*\* \(Inference\): /);
+    assert.match(assessment, /- \*\*A specific test-code defect as well\*\* \(Inference\): name the line and the mistake, in its own point\./);
+    assert.match(assessment, /- \*\*Not established\*\* \(Uncertain\): .*Name the missing evidence\./);
+  });
+
+  test('"correct" needs the checked steps and a source that matches the run; an application failure alone never shows it', () => {
+    assert.match(assessment, /Correct for this failure\*\* \(Inference\): the steps on the failure path do what the application should support, the source matches the run, and nothing in the source or the artifacts points to a test mistake\. Say what you checked/);
+    assert.match(assessment, /An application failure alone never shows that the test is correct\./);
+    // The cases that leave correctness open: no source, a source/artifact mismatch, an uninspected route handler.
+    assert.match(assessment, /Not established\*\* \(Uncertain\): .*the source wasn't available, it doesn't match the run, or a route handler's effect couldn't be inspected/);
+  });
+
+  test('evidence collection: reuse what is enough, no calls only for the assessment, never skip what the classification needs', () => {
+    assert.match(assessment, /Use the evidence you already have when it is sufficient\. Avoid redundant tool calls, but don't skip evidence necessary to support your conclusions\./);
+  });
+
+  test('several defects keep the four classes and exactly one classification; an undecided cause stays Inconclusive', () => {
+    const several = classifyStep.slice(classifyStep.indexOf('**Several defects.**'));
+    assert.match(several, /Still pick exactly one classification: the one the evidence shows caused the observed failure\./);
+    assert.match(several, /Describe any other defect in its own analysis point\./);
+    assert.match(several, /If the evidence can't establish which defect caused the failure, classify \*\*Inconclusive\*\* and say what would decide it\./);
+    assert.match(skill, /## Step 4: Classify\n\nPick exactly one:/);
+  });
+
+  test('the fix states that a correct test needs no change, and optional hardening is labelled as such', () => {
+    assert.match(skill, /If the test is correct, say it needs no change; label any optional test hardening as optional and not a fix for this failure/);
+  });
+});
+
+describe('investigate-failure Skill: attempt-level trace provenance (R5 Increment 3)', () => {
+  const attribution = section('**Attribute trace facts to their attempt.**', '## Step 4');
+
+  test('outcome, attachment and inspected contents are kept apart, each with its retry', () => {
+    assert.match(attribution, /Keep three facts apart and name the retry for each: the attempt's outcome \(from `get_failure_details`\), whether it has a trace attachment \(Step 2\), and what `get_trace_summary` returned for it\./);
+    assert.match(attribution, /Name the retry with every trace fact, in analysis points too/);
+    assert.match(attribution, /Report an attempt without a trace as a fact about its attachments .*not as a statement about trace contents\./);
+  });
+
+  test('cross-attempt reasoning stays possible, but one attempt\'s findings are never observations about another', () => {
+    assert.match(attribution, /Findings from one attempt must not be presented as observations about another attempt\./);
+    assert.match(attribution, /Compare attempts when their own evidence supports it, and label a cross-attempt explanation as an Inference, or as Uncertain when an attempt's evidence is missing/);
+    assert.doesNotMatch(skill, /says nothing about another attempt/);
+  });
+
+  test('the report template lists one trace row per retry called and names attempts without a trace', () => {
+    assert.match(skill, /- ✅\/⚠️\/⏭️ Trace — `<path>` \(`get_trace_summary` retry N: <status>; .*one row per retry you called it for, and name the attempts that have no trace attachment\)/);
+  });
+});
+
+describe('investigate-failure Skill: scenario-agnostic', () => {
+  test('no scenario IDs, canaries or scenario fixture details (routes, names, texts) in the Skill', () => {
+    assert.doesNotMatch(skill, /\bS\d{2}\b|TDCANARY|canary/i);
+    assert.doesNotMatch(skill, /\/api\/|\/reports|monthly|profile|Dana|Acme|\.csv|Service Unavailable/i);
+  });
+});

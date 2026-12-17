@@ -32,7 +32,7 @@ It is not deployed: it needs the `work` folder ACE, a restage, a new `check --ac
 - a read-only `eval diagnose`;
 - an opt-in `eval live --output-diagnostics` stream capture.
 
-It found that the rejected payloads are cut inside Claude Code (2,048 characters kept), not by test-detective, and that the problem predates the sandbox. No live run has used the capture yet. The Stage 2.6 state below is otherwise unchanged.
+It found that the rejected payloads are cut inside Claude Code (2,048 characters kept), not by test-detective, and that the problem predates the sandbox. One sandboxed S07 session (2026-12-17) used the capture: exact and accepted, one accepted StructuredOutput attempt whose stream matched the parsed input. R5 Increment 3 (offline only) changed the Skill's wording: an explicit test-code assessment, one classification when several defects exist, and attempt-level trace provenance. Scorer v14, the schema, the subagent and every truth are unchanged. The new scorer cases record three v14 limitations the live validation must read around (`evals/README.md`, "Skill versions"). The staged runtime must be restaged before any sandbox session. The Stage 2.6 state below is otherwise unchanged.
 
 ### Stage 2.6 — expanding evaluation coverage
 
@@ -103,6 +103,13 @@ Skills live in `.claude/skills/<name>/SKILL.md`. `investigate-failure` must stay
 The Skill reads traces only through `get_trace_summary` (since Stage 3.6; the raw `unzip`/`grep`/`head` fallback and its permissions are gone). When the tool is unavailable, denied or fails, or returns `unsupported`, the trace is reported as present but not inspectable, with the reason and lowered confidence; the Skill never says an uninspected trace contains or lacks an event. Its only shell command is `ls -l` for source modification times (`Bash(ls *)`). `src/agent/test/skill.test.ts` checks the Skill's Bash patterns against `ALLOWED_TOOLS` and that the old raw-archive commands are no longer approved. If you change either, keep the two in sync and record the new Skill hash in `evals/README.md` ("Skill versions"). Don't re-add archive commands without approval.
 
 When classifying, the Skill never decides from an HTTP status or route marker alone. `"_wasFulfilled":true` / `marker: "fulfilled"` only says a route handler answered: the response may come from `route.fetch()`, passed on unchanged or modified. A missing marker doesn't prove a live backend. The Skill weighs the spec's route handler with the trace summary's identifier-based fetch links (`fetchedStatus`, `statusChanged`), request correlation, timing and coverage; a test that fulfills its own error and then expects success is a test-code defect, a linked fetch whose error status the handler passed on unchanged points to the backend, and anything ambiguous lowers confidence or stays Inconclusive. It labels analysis points as observed, inference or uncertain. Keep these rules if you edit its classification step.
+
+Since R5 Increment 3 the Skill also:
+- states one evidence-based test-code assessment: correct for this failure, a specific defect as well, or not established; an application failure alone never shows the test is correct;
+- keeps exactly one classification when several defects exist (an undecided cause stays Inconclusive);
+- names the retry with every trace fact, reports an attempt without a trace as an attachment fact, and never presents one attempt's findings as observations about another.
+
+`skill.test.ts` pins this wording, and a guard keeps scenario IDs, canaries and fixture details out of the Skill. Don't tune the Skill's phrasing to scorer patterns.
 
 ## Claude Code Subagents
 

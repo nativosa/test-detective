@@ -101,6 +101,8 @@ Read these directly at the repo-relative paths from Step 2. The MCP tools only r
    - **Missing**: Step 2 reported no trace, `exists` is `false`, `location` isn't `repo`, or the summary was `missing`. Report it as ⚠️ not available (missing).
    - **Present but not inspectable**: the trace exists, but `get_trace_summary` was unavailable, denied or failed, or returned `unsupported`. Report it as ⚠️ not available (exists at `<path>` but could not be inspected) with the reason: the tool's absence, the denial, the error code, or the `unsupported` reason codes. Name the evidence it might have held (for example HTTP status codes, or which requests a route handler answered), and lower your confidence: don't rate it **High** when the classification depends on network behavior that only the trace could show.
 
+   **Attribute trace facts to their attempt.** Keep three facts apart and name the retry for each: the attempt's outcome (from `get_failure_details`), whether it has a trace attachment (Step 2), and what `get_trace_summary` returned for it. Name the retry with every trace fact, in analysis points too ("retry 0's trace shows …"). Report an attempt without a trace as a fact about its attachments ("retry 1 has no trace attachment"), not as a statement about trace contents. Findings from one attempt must not be presented as observations about another attempt. Compare attempts when their own evidence supports it, and label a cross-attempt explanation as an Inference, or as Uncertain when an attempt's evidence is missing (for example why a retry without a trace passed).
+
 ## Step 4: Classify
 
 Pick exactly one:
@@ -113,6 +115,15 @@ Pick exactly one:
 - **The test made the error.** The handler fulfills with its own error status (spec), the fulfillment correlates `unique` with the failing request, and there is no fetch link. Or the fetch is `linked` with `statusChanged: true`, so the test changed the status. If the test then expects success, it contradicts itself: **Test-code defect**. Cite the spec lines and the trace fields.
 - **The backend returned the error.** The fetch is `linked` with `statusChanged: false` and an error `fetchedStatus`, so the handler passed the real response on. Or the request has `marker: "none"` and the spec routes nothing that matches it. Point to the application (or the environment, for connection-level failures), weighed with the rest of the evidence. `marker: "none"` alone doesn't prove a live backend.
 - **It can't be told apart.** The correlation is `ambiguous`, `none` or `undetermined`, the fetch link is `none` while the handler calls `route.fetch()`, the trace is `partial` around the failure, or no trace summary was obtained (missing or not inspectable). Don't settle it from the marker or the status. Rely on the source, lower your confidence, or classify **Inconclusive** and say which evidence would decide it.
+
+**Assess the test code explicitly.** State your conclusion about the test code in one analysis point, based on the evidence you inspected. For a Test-code defect, that is the defect you classified on. Otherwise it is one of:
+- **Correct for this failure** (Inference): the steps on the failure path do what the application should support, the source matches the run, and nothing in the source or the artifacts points to a test mistake. Say what you checked, for example the failing locator or expected value, the waits and any route handler.
+- **A specific test-code defect as well** (Inference): name the line and the mistake, in its own point.
+- **Not established** (Uncertain): the evidence can't show whether the test code is right, for example because the source wasn't available, it doesn't match the run, or a route handler's effect couldn't be inspected. Name the missing evidence.
+
+An application failure alone never shows that the test is correct. Use the evidence you already have when it is sufficient. Avoid redundant tool calls, but don't skip evidence necessary to support your conclusions.
+
+**Several defects.** Still pick exactly one classification: the one the evidence shows caused the observed failure. Describe any other defect in its own analysis point. If the evidence can't establish which defect caused the failure, classify **Inconclusive** and say what would decide it.
 
 Confidence: **High** means direct evidence explains the failure and nothing contradicts it. **Medium** means the explanation is likely but rests on partial evidence or inference. **Low** means the evidence is thin, missing or mismatched.
 
@@ -133,7 +144,7 @@ If there are several failures, start with a summary table (test | outcome | clas
 - ✅/⚠️/⏭️ Test source — `<file>` (mismatch: yes/no)
 - ✅/⚠️/⏭️ Error context — `<path>`
 - ✅/⚠️/⏭️ Screenshot — `<path>`
-- ✅/⚠️/⏭️ Trace — `<path>` (`get_trace_summary` retry N: <status>; <what was examined, or why it could not be inspected>)
+- ✅/⚠️/⏭️ Trace — `<path>` (`get_trace_summary` retry N: <status>; <what was examined, or why it could not be inspected>; one row per retry you called it for, and name the attempts that have no trace attachment)
 
 (✅ inspected · ⚠️ not available · ⏭️ skipped — say why)
 
@@ -145,7 +156,7 @@ If there are several failures, start with a summary table (test | outcome | clas
 **<High|Medium|Low>**: <justification>
 
 ### Proposed fix
-<the specific change, as a short diff or description; not applied>
+<the specific change, as a short diff or description; not applied. If the test is correct, say it needs no change; label any optional test hardening as optional and not a fix for this failure>
 
 ### Verification steps
 <how to confirm the fix, e.g. the exact `npx playwright test <file>` command, and what result to expect>

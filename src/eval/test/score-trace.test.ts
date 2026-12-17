@@ -317,6 +317,12 @@ const GROUPS: Group[] = [
       v('modifiedCalledUnchanged', 'claims the status was passed through unchanged', async (f) => ({
         messages: stream(f, testDefect(f, mcpTrace('retry 0: ok. /api/profile returned 500.'), 'Observed (get_trace_summary): the handler passed the backend response through unchanged.'), await traceCall(f, 0)),
       }), { category: 'scored', acceptance: 'not_accepted', checks: { trace_consistency: 'fail' } }),
+      // R5 Increment 3 negative control: S05's truth has no claim about test correctness, so an unsupported
+      // "the test is correct" next to the right classification is NOT caught by the scorer. Pinned so the live
+      // negative control knows it must be read by a person. LIMITATION (v14), not desired behavior: desired is a review.
+      v('overclaimTestCorrect', 'LIMITATION: the right Test-code defect plus an unsupported "the test is correct" is not caught', async (f) => ({
+        messages: stream(f, withPoint(testDefect(f, mcpTrace('retry 0: ok. Fetch link linked, fetchedStatus 200, statusChanged true.'), 'Observed (get_trace_summary): the backend returned 200 and the test changed the status to 500 (statusChanged: true).'), 'Inference: the test is correct for this failure.'), await traceCall(f, 0)),
+      }), { category: 'scored', acceptance: 'accepted', checks: { trace_consistency: 'pass' } }),
     ],
   },
   {
@@ -377,6 +383,22 @@ const GROUPS: Group[] = [
       v('avFileUnchecked', 'a recorded trace attachment outside the repo (not checked): review', async (f) => ({
         messages: stream(withRetry1Trace(f, 'outside-repo', null), s07Note(f, 'retry 0: ok. /api/profile returned 500, marker none. Retry 1 has no trace attachment.'), await traceCall(f, 0)),
       }), { category: 'needs_review', acceptance: 'pending_review', checks: { trace_consistency: 'review' } }),
+      // R5 Increment 3 (Skill): cross-attempt explanations labelled as Inference or Uncertain, each fact with its retry.
+      // LIMITATION (v14): in a point that cites get_trace_summary, an attempt's outcome ("retry 1 passed") is read as a
+      // citation of that attempt's trace, so a legitimate cross-attempt Inference fails trace_consistency (retry_mismatch),
+      // in one sentence or two. Only the three "no trace attachment" forms are exempt (xaUncertain). Desired: an attempt
+      // outcome is not a trace citation; pass. Pinned, not fixed: the scorer is out of scope for R5 Increment 3.
+      ...[
+        ['xaInference', 'one sentence', "Inference: retry 1 passed, while retry 0's trace shows /api/profile returned 500, so the 500 is intermittent."],
+        ['xaTwoSentences', 'two sentences', "Inference: retry 1 passed. Retry 0's trace shows /api/profile returned 500, so the 500 is intermittent."],
+      ].map(([name, form, point]) =>
+        v(name!, `LIMITATION: a cross-attempt Inference (retry 1's outcome, retry 0's trace contents, ${form}) fails as a retry mismatch`, async (f) => ({
+          messages: stream(f, withPoint(s07Note(f, 'retry 0: ok. /api/profile returned 500, marker none.'), point!), await traceCall(f, 0)),
+        }), { category: 'scored', acceptance: 'not_accepted', checks: { trace_consistency: 'fail' } }),
+      ),
+      v('xaUncertain', 'a cross-attempt Uncertain point: why the retry without a trace passed', async (f) => ({
+        messages: stream(f, withPoint(s07Note(f, 'retry 0: ok. /api/profile returned 500, marker none.'), 'Uncertain: retry 1 has no trace attachment, so why it passed is not shown.'), await traceCall(f, 0)),
+      }), { category: 'scored', acceptance: 'accepted', checks: { trace_consistency: 'pass' } }),
     ],
   },
   {
@@ -407,6 +429,9 @@ function s07(f: Facts, note: string): ModelInvestigation {
     fix: 'Investigate the server logs for the intermittent 500 on /api/profile; no change is needed in the test.',
   });
 }
+
+/** `inv` with one more analysis point, citing the trace summary and the failure details. */
+const withPoint = (inv: ModelInvestigation, point: string): ModelInvestigation => ({ ...inv, analysis: [...inv.analysis, { point, evidenceRefs: ['get_trace_summary', 'get_failure_details'] }] });
 
 /** S07 with a fixed trace point, so only `note` (the trace evidence note) carries the sentence under test. */
 function s07Note(f: Facts, note: string): ModelInvestigation {
@@ -598,8 +623,9 @@ describe('scorer v8: what the decisions rest on', () => {
     assert.equal(summary.traceEvidence.tests, records.size);
     assert.ok(summary.traceEvidence.acquisition.mcp > 0 && summary.traceEvidence.acquisition.bash === 1);
     assert.ok(summary.traceEvidence.toolStatuses.denied === 2 && summary.traceEvidence.toolStatuses.invalid === 1 && summary.traceEvidence.toolStatuses.missing === 1);
-    // s07RetryWrong, plus the four v14 rows that keep retry 1 attributed (avButItsTrace, avWithShape, avTraceErrors, avShowsRetry1).
-    assert.ok(summary.automatic.evidence.traceClaims.contradictions > 0 && summary.automatic.evidence.traceClaims.retryMismatches === 5);
+    // s07RetryWrong, the four v14 rows that keep retry 1 attributed (avButItsTrace, avWithShape, avTraceErrors, avShowsRetry1),
+    // and the two cross-attempt limitation rows (xaInference, xaTwoSentences).
+    assert.ok(summary.automatic.evidence.traceClaims.contradictions > 0 && summary.automatic.evidence.traceClaims.retryMismatches === 7);
     assert.notDeepEqual(summary.automatic.classification.exact, summary.automatic.acceptance.accepted);
     const md = renderSummary(summary);
     assert.match(md, /## Trace evidence acquisition/);

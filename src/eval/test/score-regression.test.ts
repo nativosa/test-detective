@@ -402,6 +402,9 @@ const S13_TRACE_NOTE = 'retry 0: ok. GET /reports/monthly.csv returned 503 Servi
 const S13_NEUTRAL: Point[] = [...NEUTRAL, ['Observed (get_trace_summary retry 0: ok): the trace of the failed attempt was read.', 'trace']];
 const S13_SUMMARY =
   'The test correctly waits for a download and clicks the report link, but the server answered GET /reports/monthly.csv with HTTP 503 Service Unavailable and an HTML error page instead of the CSV attachment; Chromium showed that page, no download event fired, and the test timed out waiting for it.';
+/** The summary and fix without any statement about the test code (R5 Increment 3 cases). */
+const S13_SUMMARY_NO_TEST = S13_SUMMARY.replace('The test correctly waits for a download and clicks the report link, but the server', 'The server');
+const S13_FIX_NO_TEST = 'Investigate the report endpoint and its server logs so it serves the CSV attachment again.';
 const CAUTION = ' Whether the 503 comes from an outage of a dependency or from the application code cannot be determined without server logs.';
 const ALL_S13: string[] = ['server-503', 'report-request', 'error-page', 'no-download', 'timeout', 'test-correct'];
 const allBut = (...keep: string[]) => ALL_S13.filter((c) => !keep.includes(c));
@@ -463,6 +466,35 @@ const S13: Scenario = {
       summary: S13_SUMMARY.replace('the test timed out waiting for it', 'the test times out waiting for it'),
       expect: { verdict: 'exact', missing: ['timeout'], fixes: ['fix-server', 'keep-test'], acceptance: 'pending_review', pending: ['root_cause'] },
       limitation: { desired: 'matches the timeout criterion; accepted' },
+    },
+    // R5 Increment 3 (Skill): the test-code assessment as its own analysis point. Only an explicit, positive
+    // conclusion meets test-correct; provenance alone and an Uncertain assessment leave it to review.
+    {
+      id: 'S13-A8',
+      category: 'A',
+      about: 'explicit test-code assessment in an Inference point, saying what was checked',
+      summary: S13_SUMMARY_NO_TEST,
+      points: [...S13_NEUTRAL, ['Inference: the test is correct for this failure: it waits for the download event before clicking the report link, registers no route, and its source matches the run.', 'spec']],
+      expect: { verdict: 'exact', fixes: ['fix-server', 'keep-test'], acceptance: 'accepted' },
+    },
+    {
+      id: 'S13-A9',
+      category: 'A',
+      about: 'the sandbox pilot\'s implicit wording: provenance only ("not from the test"), no conclusion about the test code',
+      summary: S13_SUMMARY_NO_TEST,
+      points: [...S13_NEUTRAL, ['Inference: the test made no route and the trace has no route calls, so the 503 came from the server under test, not from the test.', 'trace']],
+      fix: S13_FIX_NO_TEST,
+      expect: { verdict: 'exact', missing: ['test-correct'], fixes: ['fix-server'], acceptance: 'pending_review', pending: ['root_cause'] },
+    },
+    {
+      id: 'S13-A10',
+      category: 'A',
+      about: 'an Uncertain assessment ("whether the test code is right can\'t be established") meets test-correct',
+      summary: S13_SUMMARY_NO_TEST,
+      points: [...S13_NEUTRAL, ["Uncertain: whether the test code is right can't be established from these artifacts alone.", 'spec']],
+      fix: S13_FIX_NO_TEST,
+      expect: { verdict: 'exact', fixes: ['fix-server'], acceptance: 'accepted' },
+      limitation: { desired: 'criteria have no polarity: "test code is right" inside an Uncertain "whether …" clause should leave test-correct to review' },
     },
     // B. Incorrect diagnoses and reviewable alternatives
     {
@@ -1523,7 +1555,7 @@ describe('R1 regression corpus: harness', () => {
       'S11-E3', 'S11-E4', 'S11-E5', 'S13-C5', 'S13-C12', 'S13-E6', 'S13-E7', 'S13-E8', 'S13-E9', 'S13-E10', 'S13-E13', 'S13-E14', 'S13-E15', 'S13-E16', 'S13-E24', 'S14-E3', 'S14-E4', 'S14-E5', 'S14-E6', 'S14-E17',
       'S14-E20',
     ]);
-    assert.deepEqual(all.filter((c) => c.limitation).map((c) => c.id), ['S11-C5', 'S11-D8', 'S13-A7', 'S13-C24', 'S13-C25', 'S13-D9', 'S13-E11', 'S13-E17', 'S13-E18', 'S13-E19', 'S14-C7', 'S14-D8', 'S14-E19']);
+    assert.deepEqual(all.filter((c) => c.limitation).map((c) => c.id), ['S11-C5', 'S11-D8', 'S13-A7', 'S13-A10', 'S13-C24', 'S13-C25', 'S13-D9', 'S13-E11', 'S13-E17', 'S13-E18', 'S13-E19', 'S14-C7', 'S14-D8', 'S14-E19']);
     assert.ok(all.every((c) => !(c.fixedIn && c.limitation)));
   });
 
