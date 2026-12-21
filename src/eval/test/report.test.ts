@@ -346,6 +346,26 @@ describe('combined report over several runs', () => {
     const ok = await cli('report', '--run', a, '--run', b, '--out', path.join(base, 'cli-combined'));
     assert.match(ok.stdout, /# Evaluation summary: cli-combined/);
   });
+
+  test('CLI: combined report, default and --json', async () => {
+    const cli = (...argv: string[]) => run(process.execPath, [path.join(REPO_ROOT, 'src', 'eval', 'main.ts'), ...argv], { cwd: REPO_ROOT });
+    const before = [await filesOf(a), await filesOf(b)];
+    const mdOut = path.join(base, 'cli-combined-md');
+    const md = await cli('report', '--run', a, '--run', b, '--out', mdOut);
+    assert.equal(md.stdout, await readFile(path.join(mdOut, SUMMARY_MD), 'utf8'), 'default output is the Markdown file, unchanged');
+
+    const jsonOut = path.join(base, 'cli-combined-json');
+    const json = await cli('report', '--run', a, '--run', b, '--out', jsonOut, '--json');
+    assert.equal(json.stdout, await readFile(path.join(jsonOut, SUMMARY_JSON), 'utf8'), 'stdout is summary.json byte for byte');
+    assert.ok(json.stdout.endsWith('\n') && !json.stdout.endsWith('\n\n'), 'exactly one trailing newline');
+    const parsed = Summary.parse(JSON.parse(json.stdout));
+    assert.equal(parsed.runs.length, 2);
+    assert.equal(parsed.runId, 'cli-combined-json');
+    assert.deepEqual((await readdir(jsonOut)).sort(), [SUMMARY_JSON, SUMMARY_MD]);
+    assert.equal(await readFile(path.join(jsonOut, SUMMARY_MD), 'utf8'), `${renderSummary(parsed)}\n`);
+    assert.deepEqual([await filesOf(a), await filesOf(b)], before, 'source runs are only read');
+    await assert.rejects(cli('report', '--run', a, '--run', b, '--json'), (e: { code: number }) => e.code === 2);
+  });
 });
 
 describe('CLI', () => {
@@ -383,6 +403,34 @@ describe('CLI', () => {
     await writeRunManifest(dir, 'unscored');
     await mkdir(path.join(dir, 'S02-01'));
     await assert.rejects(cli('report', '--run', dir), (e: { code: number; stderr: string }) => e.code === 1 && /has no score\.json; run "npm run eval -- score/.test(e.stderr));
+    assert.equal(await stat(path.join(dir, SUMMARY_JSON)).then(() => true, () => false), false);
+  });
+
+  test('report prints the Markdown by default, unchanged (single run)', async () => {
+    const dir = await copyRun('cli-report-md');
+    const reported = await cli('report', '--run', dir);
+    assert.equal(reported.stdout, await readFile(path.join(dir, SUMMARY_MD), 'utf8'));
+    assert.equal(await stat(path.join(dir, SUMMARY_JSON)).then(() => true, () => false), true);
+  });
+
+  test('report --json prints summary.json byte for byte (single run)', async () => {
+    const dir = await copyRun('cli-report-json');
+    await rm(path.join(dir, SUMMARY_JSON));
+    await rm(path.join(dir, SUMMARY_MD));
+    const reported = await cli('report', '--run', dir, '--json');
+    assert.equal(reported.stdout, await readFile(path.join(dir, SUMMARY_JSON), 'utf8'));
+    assert.ok(reported.stdout.endsWith('\n') && !reported.stdout.endsWith('\n\n'), 'exactly one trailing newline');
+    const parsed = Summary.parse(JSON.parse(reported.stdout));
+    assert.equal(parsed.runId, GOLDEN_RUN_ID);
+    assert.equal(await readFile(path.join(dir, SUMMARY_MD), 'utf8'), `${renderSummary(parsed)}\n`, 'summary.md is still written');
+  });
+
+  test('report --json on errors writes nothing to stdout', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'td-report-'));
+    after(() => rm(dir, { recursive: true, force: true }));
+    await writeRunManifest(dir, 'unscored-json');
+    await mkdir(path.join(dir, 'S02-01'));
+    await assert.rejects(cli('report', '--run', dir, '--json'), (e: { code: number; stdout: string; stderr: string }) => e.code === 1 && e.stdout === '' && /has no score\.json/.test(e.stderr));
     assert.equal(await stat(path.join(dir, SUMMARY_JSON)).then(() => true, () => false), false);
   });
 
