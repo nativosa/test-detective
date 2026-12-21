@@ -248,7 +248,7 @@ A separately approved milestone, independent of the investigation stages above. 
   - the Skill keeps `disable-model-invocation: true` and no `allowed-tools`;
   - the planner and reviewer keep exactly `Read, Grep, Glob` with `dontAsk`;
   - the implementer keeps no `permissionMode`;
-  - the gate list stays offline (`typecheck`, `test:mcp`, `test:agent`, `test:eval`, `test:workflow`) and identical in the Skill and the PR check;
+  - the gate list stays offline (`typecheck`, `test:mcp`, `test:agent`, `test:eval`, `test:workflow`). The PR check runs the same list except `test:eval`: the elevated GitHub runner without 8.3 names fails 56 of its sandbox and isolation tests. Don't make it pass there by skipping or changing those tests;
   - at most two correction cycles, draft PRs only, and never merge or deploy.
 - **Not yet exercised.** Stage 1A validated only the configuration (static tests plus an SDK initialization probe that sent no prompt). Stage 1B, the first live run, needs its own approval because it makes model requests.
 

@@ -35,6 +35,8 @@ const section = (heading: string) => {
 };
 
 const GATES = ['typecheck', 'test:mcp', 'test:agent', 'test:eval', 'test:workflow'];
+/** Gates the PR check can't run: the runner is an elevated administrator without 8.3 short names. */
+const LOCAL_ONLY_GATES = ['test:eval'];
 /** Commands that use the network, a browser or a model, or write evaluation artifacts. */
 const FORBIDDEN_COMMANDS = [/^npm test\b/, /^npm run (investigate|eval|test:repeat|test:headed|test:ui|test:debug|report)\b/, /playwright/];
 const WRITE_TOOLS = ['Edit', 'Write', 'NotebookEdit', 'Bash', 'PowerShell', 'Agent'];
@@ -193,9 +195,10 @@ describe('workflow subagents', async () => {
 });
 
 describe('offline PR check', () => {
-  test('runs exactly the Skill\'s gates after npm ci, on Windows', () => {
+  test('runs the Skill\'s gates in order after npm ci, on Windows, except the local-only ones', () => {
     const runs = [...ci.matchAll(/^\s+- run: (.+)$/gm)].map((m) => m[1]!);
-    assert.deepEqual(runs, ['npm ci', ...GATES.map((s) => `npm run ${s}`)]);
+    assert.deepEqual(runs, ['npm ci', ...GATES.filter((s) => !LOCAL_ONLY_GATES.includes(s)).map((s) => `npm run ${s}`)]);
+    for (const s of LOCAL_ONLY_GATES) assert.match(ci, new RegExp(`^# .*${s} is a local-only gate`, 'm'), `${s}'s absence is explained`);
     assert.match(ci, /^\s+runs-on: windows-latest$/m);
   });
 

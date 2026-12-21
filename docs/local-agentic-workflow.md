@@ -87,13 +87,17 @@ The orchestrator also records `git hash-object artifacts/results.json` and the n
 - the step order, delegations, handoff files, `status.json` example, gate list, correction limit and stop conditions;
 - the draft-only PR;
 - the agents' tool allowlists, read-only roles and permission modes;
-- that the CI workflow runs exactly the Skill's gates.
+- that the CI workflow runs the Skill's gates in order, apart from the documented local-only `test:eval`.
 
 These are text checks: they show the configuration says the right things, not that a session obeys it.
 
 ### PR check
 
-`.github/workflows/offline-checks.yml` runs `npm ci` and the same five gates on `windows-latest` for every pull request (read-only `contents` permission, no secrets). It uses Windows because the suite is developed and verified there, including its Windows-only sandbox tests. No branch protection is configured, so the check reports but doesn't block a merge.
+`.github/workflows/offline-checks.yml` runs `npm ci` and four of the five gates (`typecheck`, `test:mcp`, `test:agent`, `test:workflow`) on `windows-latest` for every pull request (read-only `contents` permission, no secrets).
+
+`test:eval` is a **local-only gate**. Its sandbox and isolation tests assume a standard user at Medium integrity with 8.3 short names. The GitHub runner is an elevated administrator (High integrity) on a drive without short names, so the first run failed 56 of 1210 tests that pass locally. The tests weren't changed. The orchestrator still runs `test:eval` in every cycle, so a PR's green check doesn't cover it.
+
+No branch protection is configured on `main` (verified: the API answers "Branch not protected"), so the check reports but doesn't block a merge.
 
 ## Failure handling
 
@@ -124,6 +128,6 @@ Stage 1B needs its own approval, because it makes real model requests on your ac
 1. Choose a small, controlled requirement with clear acceptance criteria that touches only ordinary code and tests (for example a pure helper in `src/eval/` with unit tests), nothing on the approval-gated list.
 2. Start from a clean `main` that matches `origin/main`, in Default permission mode, with `gh auth status` passing.
 3. Run `/issue-to-pr <requirement>`. Approve the plan only if it matches the requirement. Approve each permission prompt individually.
-4. At the draft PR step, compare `gates.md` with the CI run on the PR. Check that `.workflow/<run-id>/` is complete and `status.json` ends in `completed`.
+4. At the draft PR step, compare `gates.md` with the CI run on the PR (CI doesn't run `test:eval`). Check that `.workflow/<run-id>/` is complete and `status.json` ends in `completed`.
 5. In a second run (optional), give a requirement with a deliberately missing critical detail, and confirm the planner returns BLOCKED and implementation doesn't start.
 6. Record what happened: stops, corrections, prompts, deviations and cost. Treat the result as one observation, not a reliability estimate. Review and merge the PR (or close it) yourself.
