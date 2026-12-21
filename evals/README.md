@@ -739,7 +739,7 @@ npm run eval -- report --run <dir> [--json]                                     
 npm run eval -- report --run <dir> --run <dir> [...] --out <dir> [--json]               # one summary over several runs, in <dir>
 ```
 
-`report` prints the Markdown summary by default. With `--json` it prints `summary.json`'s exact content to stdout instead (byte for byte, one trailing newline) and still writes both files.
+`report` prints the Markdown summary by default. With `--json` it prints `summary.json`'s exact content to stdout instead (byte for byte, one trailing newline) and still writes both files. For machine-readable output, run it as `npm run --silent eval -- report … --json`: plain `npm run` prints its own script banner (`> test-detective@… eval` and the command line) to stdout before the JSON, so the combined output isn't valid JSON.
 
 Both commands are offline: they read saved files, the current `truth.json` files and verified snapshots, and never start a session, call a model or run Playwright (`separation.test.ts` checks their import graph). Live runs will be written to `evals/runs/<runId>/` (gitignored). The format, defined in `src/eval/runs.ts`:
 

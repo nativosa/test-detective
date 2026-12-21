@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { exec, execFile } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -423,6 +423,17 @@ describe('CLI', () => {
     const parsed = Summary.parse(JSON.parse(reported.stdout));
     assert.equal(parsed.runId, GOLDEN_RUN_ID);
     assert.equal(await readFile(path.join(dir, SUMMARY_MD), 'utf8'), `${renderSummary(parsed)}\n`, 'summary.md is still written');
+  });
+
+  test('report --json through the documented npm run --silent command prints summary.json byte for byte', async () => {
+    const dir = await copyRun('cli-report-npm-json');
+    await rm(path.join(dir, SUMMARY_JSON));
+    await rm(path.join(dir, SUMMARY_MD));
+    // A shell resolves npm (npm.cmd on Windows); the double quotes work in both cmd.exe and sh.
+    assert.ok(!/["$`%]/.test(dir), 'the temp path needs no further quoting');
+    const { stdout } = await promisify(exec)(`npm run --silent eval -- report --run "${dir}" --json`, { cwd: REPO_ROOT });
+    assert.equal(stdout, await readFile(path.join(dir, SUMMARY_JSON), 'utf8'));
+    assert.equal(Summary.parse(JSON.parse(stdout)).runId, GOLDEN_RUN_ID);
   });
 
   test('report --json on errors writes nothing to stdout', async () => {
