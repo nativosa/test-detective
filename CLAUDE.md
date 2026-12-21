@@ -59,6 +59,7 @@ npm run eval -- report --run <dir>        # summary.json + summary.md from the s
 npm run eval -- report --run <a> --run <b> --out <dir>  # one combined summary over several runs; source runs are only read
 npm run eval -- diagnose --run <dir> [--json]  # StructuredOutput attempts of a saved run (read-only, prints only)
 npm run eval -- live --scenario <id> --max-budget-usd <n>  # ONE live session (real model requests; ask first)
+npm run test:workflow # static checks on the issue-to-pr workflow configuration (node:test, offline)
 npm run test:repeat   # initial stability check (--repeat-each=5)
 npm run report        # open HTML report
 npx playwright test --list --reporter=list  # discovery check; see the note below
@@ -236,6 +237,20 @@ Registered in `.mcp.json` as `test-detective` (stdio, `node src/mcp/main.ts --en
 - **Workspace cleanup is bounded.** SDK `close()` doesn't wait for the CLI and its MCP server (both with cwd = workspace) to exit, so on Windows an immediate removal fails with EBUSY. `removeWorkspace` retries only lock errors until `REMOVAL_DEADLINE_MS` (above the SDK's ~7 s SIGKILL path) and records every retried attempt in `outcome.json`. A workspace still busy at the deadline is a leak and is reported as a cleanup failure. Never raise the deadline or widen the retried codes to make that go away. Cleanup is infrastructure: it is shown in the score and report but never changes the category.
 - **Shell variables in the audit.** `$NAME` is resolved only for a narrow literal `NAME=value` assignment in the same command (`shellAssignments`), and the value then gets every path check. Everything else stays `unresolved-path`. An assignment after `&&` adds a `conditional-expansion` warning. That warning, and only that one, is dismissed (kept visible in `audit.dismissed`) when the result's `permission_denials` and an error result both show the call never ran. Never classify shell variables as safe in general.
 - **`StructuredOutput` is expected, not allowed.** It is the SDK's tool for `outputFormat`. The audit records it under `audit.expected` only when the session recorded an output schema, the init message announced the tool, and the call is top-level. It is not added to any tool or permission list.
+
+## Local development workflow (Workflow Stage 1A)
+
+A separately approved milestone, independent of the investigation stages above. `docs/local-agentic-workflow.md` is the full description.
+
+- **What it is.** `/issue-to-pr` (`.claude/skills/issue-to-pr/SKILL.md`) turns the main session into an orchestrator. It delegates to three subagents in `.claude/agents/` (`workflow-planner`, `workflow-implementer`, `workflow-reviewer`), writes handoff files to the gitignored `.workflow/<run-id>/`, runs the offline gates itself, allows at most two targeted correction cycles, and ends at a draft PR after the user approves. It is the approved exception to "multiple agents" (sequential only) and "CI" in the "Do not build yet" list: three sequential workflow agents and one offline PR check (`.github/workflows/offline-checks.yml`, `windows-latest`). Nothing else on that list is approved.
+- **Separation.** It doesn't use or change the `investigate-failure` Skill, the `failure-investigator` Subagent, the MCP tools, `.mcp.json`, `.claude/settings.json`, the evaluation framework or the sandbox. The workflow agents get no MCP tools.
+- **Invariants** (`src/workflow/test/workflow-config.test.ts` pins them; keep them in sync when you edit the Skill or agents):
+  - the Skill keeps `disable-model-invocation: true` and no `allowed-tools`;
+  - the planner and reviewer keep exactly `Read, Grep, Glob` with `dontAsk`;
+  - the implementer keeps no `permissionMode`;
+  - the gate list stays offline (`typecheck`, `test:mcp`, `test:agent`, `test:eval`, `test:workflow`). The PR check runs the same list except `test:eval`: the elevated GitHub runner without 8.3 names fails 56 of its sandbox and isolation tests. Don't make it pass there by skipping or changing those tests;
+  - at most two correction cycles, draft PRs only, and never merge or deploy.
+- **Not yet exercised.** Stage 1A validated only the configuration (static tests plus an SDK initialization probe that sent no prompt). Stage 1B, the first live run, needs its own approval because it makes model requests.
 
 ## Workflow rules
 

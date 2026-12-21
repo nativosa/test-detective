@@ -44,6 +44,7 @@ Linux system dependencies (`--with-deps`) will be handled when CI is introduced.
 | `npm run mcp` | Start the MCP server on stdio (normally your MCP client starts it) |
 | `npm run investigate` | Investigate existing failures with the Agent SDK CLI (uses your Claude account, see [below](#investigation-cli-agent-sdk)) |
 | `npm run test:agent` | Offline tests for the CLI (no model requests; fake SDK streams and a fake Claude Code process) |
+| `npm run test:workflow` | Static checks on the [local development workflow](#local-development-workflow)'s Skill, agents and PR check (offline) |
 
 ## UI test suite
 
@@ -282,6 +283,10 @@ Anthropic's docs say that, unless previously approved, third-party developers ma
 
 The reported **estimated usage cost** is the SDK's own estimate at list prices (`total_cost_usd`). It is not a bill. On a subscription, usage counts against your plan limits instead. `--max-budget-usd` stops on that estimate. `--max-turns` (default 30) and `--timeout` (default 300 s) bound every run. A timeout or Ctrl+C closes the session. The SDK ends Claude Code's stdin and kills it after a grace period of about 7 s if it's still running.
 
+## Local development workflow
+
+A separate, explicitly invoked Claude Code workflow for developing this repository (Workflow Stage 1A). `/issue-to-pr <requirement>` makes the main session an orchestrator. It works through planning (`workflow-planner`, read-only), plan validation with your approval, implementation (`workflow-implementer`), independent review (`workflow-reviewer`, read-only), offline test gates, at most two targeted corrections, and a draft PR after your approval. It never merges. Handoff files go to the gitignored `.workflow/` directory, and `.github/workflows/offline-checks.yml` runs the offline gates on pull requests, except `test:eval`, which needs a standard-user Windows machine and stays local. It doesn't change the failure-investigation features. See [`docs/local-agentic-workflow.md`](docs/local-agentic-workflow.md) for the architecture, gates, failure handling, limitations and the Stage 1B pilot procedure.
+
 ## Project structure
 
 ```
@@ -291,6 +296,10 @@ src/mcp/              MCP server: report.ts (parsing), paths.ts (path safety), t
 src/mcp/test/         node:test unit and protocol tests, with synthetic report fixtures and synthetic trace archives
 src/agent/            Agent SDK CLI: args.ts, auth.ts, config.ts (SDK options), result.ts (Zod types, Markdown), run.ts (session), main.ts (entry)
 src/agent/test/       node:test tests with fake SDK streams and a fake Claude Code process (offline)
+src/workflow/test/    Static checks on the local development workflow's configuration (offline)
+.claude/              Skills (investigate-failure, issue-to-pr) and Subagents (failure-investigator, workflow-*)
+.github/workflows/    Offline PR check (offline-checks.yml)
+docs/                 Local development workflow design
 playwright.config.ts  Runner, reporters, artifact settings
 .mcp.json             Project MCP server registration for Claude Code
 CLAUDE.md             Development conventions (for humans and Claude Code)

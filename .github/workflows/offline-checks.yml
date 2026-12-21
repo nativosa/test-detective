@@ -1,0 +1,33 @@
+# Offline PR check (Workflow Stage 1A). Runs the issue-to-pr Skill's deterministic gates that were
+# verified on this runner, and nothing else: no Playwright run, no network tests, no model requests,
+# no secrets. test:eval is a local-only gate: its sandbox and isolation tests assume a standard user at
+# Medium integrity with 8.3 short names, and the runner is an elevated administrator (High integrity)
+# on a drive without them (first run: 56 of 1210 failed). It still runs in every workflow cycle locally.
+name: offline-checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:mcp
+      - run: npm run test:agent
+      - run: npm run test:workflow
