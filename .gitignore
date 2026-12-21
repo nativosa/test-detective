@@ -24,5 +24,8 @@ Thumbs.db
 evals/snapshots/
 evals/runs/
 
+# Local development workflow (issue-to-pr Skill): per-run handoff files
+.workflow/
+
 # Claude Code local settings (per developer, may hold personal permissions)
 .claude/settings.local.json

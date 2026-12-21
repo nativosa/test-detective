@@ -1,0 +1,32 @@
+# Offline PR check (Workflow Stage 1A). Runs the issue-to-pr Skill's deterministic gates and nothing
+# else: no Playwright run, no network tests, no model requests, no secrets. Windows, because that is
+# where the suite (including its Windows-only sandbox tests) is developed and verified.
+name: offline-checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:mcp
+      - run: npm run test:agent
+      - run: npm run test:eval
+      - run: npm run test:workflow
