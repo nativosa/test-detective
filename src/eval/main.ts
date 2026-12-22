@@ -8,7 +8,7 @@ import type { GenerateOutcome } from './generate.ts';
 import { LIVE_USAGE, OUTPUT_DIAGNOSTICS_FILE, parseLiveArgs, runLiveEvaluation } from './live.ts';
 import { renderOutputDiagnostics, structuredOutputDiagnostics } from './output-diagnostics.ts';
 import type { OutputDiagnostics } from './output-diagnostics.ts';
-import { listEvaluations, OUTCOME_FILE, reportCombined, reportRun, scoreRun, TRANSCRIPT_FILE } from './runs.ts';
+import { listEvaluations, OUTCOME_FILE, reportCombined, reportRun, scoreRun, serialize, TRANSCRIPT_FILE } from './runs.ts';
 import type { ScoreRecord } from './score.ts';
 
 // Evaluation CLI (`npm run eval -- <command>`). Wiring only. Output goes to stdout; errors to stderr.
@@ -19,8 +19,8 @@ const USAGE = `Usage:
   npm run eval -- generate --scenario <id> [--keep-stage]
   npm run eval -- control --scenario <id> [--keep-stage]
   npm run eval -- score --run <dir> [--snapshots <dir>] [--scenarios <dir>] [--rescore]
-  npm run eval -- report --run <dir>
-  npm run eval -- report --run <dir> --run <dir> [...] --out <dir>
+  npm run eval -- report --run <dir> [--json]
+  npm run eval -- report --run <dir> --run <dir> [...] --out <dir> [--json]
   npm run eval -- diagnose --run <dir> [--json]
   npm run eval -- live --scenario <id> --max-budget-usd <n> [...]   REAL MODEL REQUESTS; run "live --help"
 
@@ -46,6 +46,8 @@ report     Aggregate the score files (and review.json, if present) into summary.
   --run <dir>         Saved run directory, already scored. Repeat it to combine several runs.
   --out <dir>         Required with several runs: a separate directory for the combined summary
                       (its name is the summary's ID). The source runs are only read.
+  --json              Print summary.json's content to stdout instead of the Markdown (both files are
+                      still written)
 
 diagnose   Describe each evaluation's StructuredOutput attempts: outcome, the CLI's length and kept
            prefix, where a rejected input stops being valid JSON, and stream facts when the run
@@ -120,7 +122,10 @@ if (command === 'generate') {
       console.log(renderScores(runDir, records));
       if (rescored.length > 0) console.log(`\nRescored ${rescored.length} evaluation(s); previous scores archived:\n${rescored.map((c) => `- ${c.evalId}: ${c.reasons.join('; ')}`).join('\n')}`);
     } else {
-      console.log((runs.length > 1 ? await reportCombined(runs, values.out!) : await reportRun(runDir)).markdown);
+      const result = runs.length > 1 ? await reportCombined(runs, values.out!) : await reportRun(runDir);
+      // serialize() already ends with one newline, so stdout equals summary.json byte for byte.
+      if (values.json === true) process.stdout.write(serialize(result.summary));
+      else console.log(result.markdown);
     }
   } catch (error) {
     console.error(`eval ${command}: ${error instanceof Error ? error.message : String(error)}`);
