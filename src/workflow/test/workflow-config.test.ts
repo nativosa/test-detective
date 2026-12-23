@@ -160,6 +160,62 @@ describe('issue-to-pr Skill: policies', () => {
   });
 });
 
+/** Step n's text up to the next `## Step` heading (Step 1's template contains its own `## ` lines). */
+const step = (n: number) => skill.slice(skill.indexOf(`\n## Step ${n} `), skill.indexOf(`\n## Step ${n + 1} `));
+
+describe('issue-to-pr Skill: checkpoint C1', () => {
+  const C1_LINE = 'Checkpoint C1 reached. Review PASS. No quality gates have run. Reply resume C1 to continue, or stop.';
+  const intro = skill.slice(0, skill.indexOf('\n## Policies'));
+
+  test('is opt-in through an exact argument prefix and recorded only in status.json', () => {
+    assert.match(intro, /starts with exactly `--checkpoint C1`/);
+    assert.match(intro, /A run without the prefix never writes `checkpoint`/);
+    assert.match(step(1), /in a C1 run, also `checkpoint: \{ id: "C1", state: "requested"/);
+    assert.doesNotMatch(step(1).split('```')[1] ?? '', /checkpoint/i, 'the requirement.md template never mentions it');
+    for (const n of [2, 4, 5, 7]) {
+      const tasks = step(n).split('\n').filter((l) => l.trimStart().startsWith('> '));
+      assert.ok(tasks.length > 0, `Step ${n} has an agent task`);
+      for (const task of tasks) assert.doesNotMatch(task, /checkpoint/i, `Step ${n} agent task`);
+    }
+  });
+
+  test('status.json documents the checkpoint states, written only in C1 runs', () => {
+    const example = /`status\.json`[^\n]*\n\n```json\n([\s\S]*?)\n```/.exec(skill)?.[1];
+    const cp = (JSON.parse(example!) as { checkpoint?: { id: string; state: string } }).checkpoint;
+    assert.deepEqual(cp && { id: cp.id, state: cp.state }, { id: 'C1', state: 'requested | pending | resumed' });
+    assert.match(section('Handoff files'), /`checkpoint` exists only in runs that requested C1/);
+  });
+
+  test('pauses after review.md is saved and before Step 6, by ending the turn', () => {
+    const review = step(5);
+    const saved = review.indexOf('Append its final message to `review.md`');
+    const pause = review.indexOf('**Checkpoint C1.**');
+    assert.ok(saved >= 0 && pause > saved, 'review.md is saved before the pause');
+    assert.ok(review.includes(C1_LINE), 'the fixed checkpoint line');
+    assert.match(review, /end your turn without another tool call/);
+    assert.match(review, /`checkpoint\.state: "pending"`/);
+    assert.match(review, /If the verdict is not PASS, stop/);
+  });
+
+  test('resumes only on the exact reply and records it before Step 6', () => {
+    const review = step(5);
+    assert.match(review, /Only the reply `resume C1` continues: set `checkpoint\.state: "resumed"`[^\n]*then go to Step 6/);
+    assert.match(review, /The reply `stop` stops/);
+    assert.match(review, /Any other reply leaves the checkpoint pending/);
+  });
+
+  test('Step 6 runs no gate while a checkpoint is not resumed', () => {
+    const gates = step(6);
+    const guard = gates.indexOf("whose `state` isn't `resumed`, don't run any gate");
+    assert.ok(guard >= 0 && guard < gates.indexOf('Run each gate command') && guard < gates.indexOf('### Gate commands'));
+    assert.match(section('Stopping'), /checkpoint C1/);
+  });
+
+  test('leaves the correction cycle unchanged', () => {
+    assert.doesNotMatch(step(7), /checkpoint/i);
+  });
+});
+
 describe('workflow subagents', async () => {
   const agents = Object.fromEntries(
     await Promise.all(['workflow-planner', 'workflow-implementer', 'workflow-reviewer'].map(async (name) => [name, frontmatter(await read(`.claude/agents/${name}.md`))] as const)),

@@ -13,6 +13,8 @@ You, the main session, are the **orchestrator**. You don't plan, implement or re
 
 If the requirement is empty, ask the user for it and stop. If it is a path to an existing file, read the requirement from that file.
 
+**Checkpoint C1 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C1` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C1 (Step 5). Any other argument that starts with `--checkpoint` is refused before Step 0. Record the request only in `status.json`, never in `requirement.md` or an agent's task. A run without the prefix never writes `checkpoint` and behaves exactly as without this paragraph.
+
 ## Policies
 
 These hold for the whole run. A violation stops the workflow (see "Stopping").
@@ -58,6 +60,7 @@ Each run has its own directory `.workflow/<run-id>/`, where `<run-id>` is `<yyyy
   "cycle": 0,
   "planValidation": { "result": "pass | fail", "issues": [] },
   "approvals": [{ "stage": "plan-validation", "what": "implement plan.md", "at": "<ISO 8601>" }],
+  "checkpoint": { "id": "C1", "state": "requested | pending | resumed", "requestedAt": "<ISO 8601>", "pendingAt": null, "resumedAt": null },
   "reviewVerdicts": [{ "cycle": 0, "verdict": "PASS | CHANGES_REQUIRED | BLOCKED" }],
   "gates": [{ "cycle": 0, "command": "npm run typecheck", "exitCode": 0 }],
   "guards": { "resultsJson": "<git hash-object of artifacts/results.json, or absent>", "evalsGeneratedFiles": 0 },
@@ -67,7 +70,7 @@ Each run has its own directory `.workflow/<run-id>/`, where `<run-id>` is `<yyyy
 }
 ```
 
-`requirementSource` is `argument` or `file:<path>`. `approvals` records only what the user actually said yes to.
+`requirementSource` is `argument` or `file:<path>`. `approvals` records only what the user actually said yes to. `checkpoint` exists only in runs that requested C1 (see above); leave it out otherwise.
 
 ## Step 0 — Preflight
 
@@ -100,7 +103,7 @@ Write `requirement.md`:
 <separate approvals the user gave in the invocation, verbatim, or "None">
 ```
 
-Don't invent criteria the user didn't imply. Write `status.json` with `stage: requirement`.
+Don't invent criteria the user didn't imply. Write `status.json` with `stage: requirement`; in a C1 run, also `checkpoint: { id: "C1", state: "requested", requestedAt: <now> }`.
 
 ## Step 2 — Planning
 
@@ -148,7 +151,17 @@ Delegate to the `workflow-reviewer` subagent. Start a new reviewer every cycle a
 
 Append its final message to `review.md` and record its verdict in `reviewVerdicts`. A BLOCKED verdict stops the workflow.
 
+**Checkpoint C1.** Only in a run whose `status.json` has `checkpoint.state: "requested"`, and only in cycle 0:
+
+1. If the verdict is not PASS, stop with `stopReason: "checkpoint C1 not reached: cycle 0 review <verdict>"`.
+2. Otherwise, after `review.md` is saved and the verdict recorded, set `stage: review`, `state: awaiting-approval`, `checkpoint.state: "pending"` and `checkpoint.pendingAt`. Then show exactly this line and end your turn without another tool call:
+
+   `Checkpoint C1 reached. Review PASS. No quality gates have run. Reply resume C1 to continue, or stop.`
+3. Only the reply `resume C1` continues: set `checkpoint.state: "resumed"`, `checkpoint.resumedAt`, `stage: gates` and `state: running` in `status.json`, then go to Step 6. The reply `stop` stops with `stopReason: "stopped at checkpoint C1"`. Any other reply leaves the checkpoint pending: answer it without running a gate, an agent or a write, and repeat the line.
+
 ## Step 6 — Deterministic test gates
+
+First, if `status.json` has a `checkpoint` whose `state` isn't `resumed`, don't run any gate: stop with `stopReason: "checkpoint C1 not resumed"`.
 
 Run each gate command from the repository root, one per shell call, in this order, even if an earlier one fails. Don't pipe or filter the output, because a pipe can hide the exit code. In PowerShell, read `$LASTEXITCODE` in the same call (for example `npm run typecheck; "exit=$LASTEXITCODE"`). On Windows, use the folder's on-disk casing (see `CLAUDE.md`).
 
@@ -220,6 +233,7 @@ Stop immediately, set `state: stopped`, `stopReason` and the current `stage` in 
 - the reviewer returns BLOCKED, or any agent or check reports a security concern (secrets, credentials, widened permissions, disabled checks, unexpected network use);
 - a guard changed during the gates;
 - the correction limit is reached, or a failure repeats;
+- the user replies `stop` at checkpoint C1, or a requested checkpoint C1 wasn't reached or resumed (Steps 5 and 6);
 - a permission prompt is denied, or the user asks to stop.
 
 When stopping, never reset, revert, stash or delete the work. Leave the working tree and the handoff files as they are for the user to inspect.
