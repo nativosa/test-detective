@@ -36,13 +36,15 @@ Planner and reviewer have no tool that writes files or runs commands (`Edit, Wri
 ```
 /issue-to-pr Add a --json flag to `npm run eval -- report` that prints summary.json to stdout
 /issue-to-pr docs/requirements/report-json.md
+/issue-to-pr --checkpoint C1 <requirement>
 ```
 
 The Skill has `disable-model-invocation: true`, so Claude never starts it on its own; only an explicit `/issue-to-pr` does. It has no `allowed-tools`, so it pre-approves nothing. Write it as a requirement with acceptance criteria where you can. If the requirement deliberately touches an approval-gated area (see Step 3 of the Skill), state that approval in the invocation so it is recorded in `requirement.md`.
 
-The run pauses for you twice:
+The run pauses for you twice (three times with `--checkpoint C1`):
 
 - after plan validation, to approve the plan;
+- with `--checkpoint C1` (failure-recovery experiments only), after the cycle 0 review PASS and before the gates; reply `resume C1` or `stop`;
 - before the commit, push and draft PR.
 
 Expect normal permission prompts in between: handoff file writes, the implementer's edits and the gate commands.
@@ -61,7 +63,7 @@ Each run writes `.workflow/<yyyyMMdd-HHmmss>-<slug>/`. `.workflow/` is gitignore
 | `review.md` | Reviewer report, one section per cycle |
 | `gates.md` | Gate commands, exit codes, node:test totals, failure excerpts and guard results, per cycle |
 | `pr-body.md` | Draft PR description |
-| `status.json` | Run ID, branch, base commit, stage, state, cycle, plan validation, approvals, review verdicts, gate exit codes, guards, stop reason, PR URL |
+| `status.json` | Run ID, branch, base commit, stage, state, cycle, plan validation, approvals, review verdicts, gate exit codes, guards, stop reason, PR URL, checkpoint (C1 runs only) |
 
 The Skill documents the `status.json` fields. Delete old run folders whenever you like; nothing reads them after the run.
 
