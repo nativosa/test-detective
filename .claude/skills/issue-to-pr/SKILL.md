@@ -13,9 +13,11 @@ You, the main session, are the **orchestrator**. You don't plan, implement or re
 
 If the requirement is empty, ask the user for it and stop. If it is a path to an existing file, read the requirement from that file.
 
-**Checkpoint C1 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C1` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C1 (Step 5). Any other argument that starts with `--checkpoint` (anything but this prefix and the C0 prefix below) is refused before Step 0. Record the request only in `status.json`, never in `requirement.md` or an agent's task. A run without the prefix never writes `checkpoint` and behaves exactly as without this paragraph.
+**Checkpoint C1 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C1` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C1 (Step 5). Any other argument that starts with `--checkpoint` (anything but this prefix and the C0 and CR prefixes below) is refused before Step 0. Record the request only in `status.json`, never in `requirement.md` or an agent's task. A run without the prefix never writes `checkpoint` and behaves exactly as without this paragraph.
 
 **Checkpoint C0 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C0` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C0 (Step 4), after the cycle 0 implementation checks and before the independent review. Record the request the same way as C1: only in `status.json`, never in `requirement.md` or an agent's task. A run has at most one checkpoint: if the rest still starts with `--checkpoint`, refuse it before Step 0. A run with neither prefix behaves exactly as without these two paragraphs.
+
+**Checkpoint CR (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint CR` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint CR (Step 4) in every cycle, after that cycle's implementation checks and before its independent review. Record the request the same way as C1 and C0: only in `status.json`, never in `requirement.md` or an agent's task. If the rest still starts with `--checkpoint`, refuse it before Step 0. A run without this prefix behaves exactly as without this paragraph.
 
 ## Policies
 
@@ -72,7 +74,24 @@ Each run has its own directory `.workflow/<run-id>/`, where `<run-id>` is `<yyyy
 }
 ```
 
-`requirementSource` is `argument` or `file:<path>`. `approvals` records only what the user actually said yes to. `checkpoint` exists only in runs that requested C1 or C0 (see above); leave it out otherwise. Its `id` is the requested checkpoint, `C1` or `C0`.
+`requirementSource` is `argument` or `file:<path>`. `approvals` records only what the user actually said yes to. `checkpoint` exists only in runs that requested C1 or C0 (see above), or CR; leave it out otherwise. Its `id` is the requested checkpoint, `C1` or `C0`.
+
+In a CR run, `checkpoint` has `id: "CR"` and one entry per cycle instead of a single `state`:
+
+```json
+{
+  "checkpoint": {
+    "id": "CR",
+    "requestedAt": "<ISO 8601>",
+    "cycles": [
+      { "cycle": 0, "state": "resumed", "requestedAt": "<ISO 8601>", "pendingAt": "<ISO 8601>", "resumedAt": "<ISO 8601>" },
+      { "cycle": 1, "state": "requested | pending | resumed", "requestedAt": "<ISO 8601>", "pendingAt": null, "resumedAt": null }
+    ]
+  }
+}
+```
+
+`cycles[i].cycle` is `i`, every entry but the last is `resumed`, and the last entry is the **current entry**. Entries exist only for cycles 0, 1 and 2.
 
 ## Step 0 — Preflight
 
@@ -105,7 +124,7 @@ Write `requirement.md`:
 <separate approvals the user gave in the invocation, verbatim, or "None">
 ```
 
-Don't invent criteria the user didn't imply. Write `status.json` with `stage: requirement`; in a C1 run, also `checkpoint: { id: "C1", state: "requested", requestedAt: <now> }`; in a C0 run, also `checkpoint: { id: "C0", state: "requested", requestedAt: <now> }`.
+Don't invent criteria the user didn't imply. Write `status.json` with `stage: requirement`; in a C1 run, also `checkpoint: { id: "C1", state: "requested", requestedAt: <now> }`; in a C0 run, also `checkpoint: { id: "C0", state: "requested", requestedAt: <now> }`; in a CR run, also `checkpoint: { id: "CR", requestedAt: <now>, cycles: [{ cycle: 0, state: "requested", requestedAt: <now>, pendingAt: null, resumedAt: null }] }`.
 
 ## Step 2 — Planning
 
@@ -135,7 +154,11 @@ Delegate to the `workflow-implementer` subagent:
 
 > Implement `.workflow/<run-id>/plan.md` on branch `feature/<slug>`. Cycle 0. Requirement: `.workflow/<run-id>/requirement.md`. Follow your rules and output format exactly.
 
-Append its final message to `implementation.md`. Then check the tree yourself; the implementer's file list is not evidence:
+Append its final message to `implementation.md`.
+
+In a CR run, apply rule 1 of checkpoint CR (below) before check 1.
+
+Then check the tree yourself; the implementer's file list is not evidence:
 
 1. `git branch --show-current` is still the feature branch, and `git rev-parse HEAD` is still `baseCommit` (no commits were made).
 2. Write `git status --porcelain=v1 --untracked-files=all` to `changed-files.txt`. Stop if it is empty or touches a path forbidden by policies 8 and 11 or `.workflow/`.
@@ -152,9 +175,24 @@ If the implementer's status is BLOCKED, stop and report its reason.
    `Checkpoint C0 reached. Implementation checks passed. No review has run. Reply resume C0 to continue, or stop.`
 2. Only the reply `resume C0` continues: set `checkpoint.state: "resumed"`, `checkpoint.resumedAt`, `stage: review` and `state: running` in `status.json`, then rerun checks 1–5 above (rewriting `changed-files.txt` and `diff.patch`), then go to Step 5 and use its task exactly as written. The reply `stop` stops with `stopReason: "stopped at checkpoint C0"`. Any other reply leaves the checkpoint pending: answer it without running a check, an agent or a write, and repeat the line.
 
+**Checkpoint CR.** Only in a run whose `status.json` has `checkpoint` with `id: "CR"`, in every cycle, including the corrections, where Step 7 repeats checks 1–5. `<n>` is `status.json` `cycle`, and the current entry is the last entry of `checkpoint.cycles`:
+
+1. **Before check 1**, compare the current entry with the cycle:
+   - `{ cycle: <n>, state: "requested" }`, or `{ cycle: <n>, state: "resumed" }` (the checks rerun after a resume): change nothing;
+   - in cycle 1 or 2, `{ cycle: <n−1>, state: "resumed" }`: these are the cycle's first checks, so append `{ cycle: <n>, state: "requested", requestedAt: <now>, pendingAt: null, resumedAt: null }`. This is the only place an entry is appended: at most once per cycle, and never for a cycle above 2;
+   - anything else (no `cycles`, an entry whose `cycle` isn't its position, an earlier entry that isn't `resumed`, a `pending` current entry, or a current entry for another cycle): stop with `stopReason: "checkpoint CR inconsistent"` before any check.
+2. **After checks 1–5 passed**, if the current entry is `{ cycle: <n>, state: "requested" }`: set its `state: "pending"` and `pendingAt`, and set `stage: implementation` (cycle 0) or `stage: correction` (cycles 1 and 2) and `state: awaiting-approval` in `status.json`. Then show exactly this line, with `<n>` replaced by the cycle number, and end your turn without another tool call:
+
+   `Checkpoint CR reached (cycle <n>). Implementation checks passed. No review has run for this cycle. Reply resume CR <n> to continue, or stop.`
+
+   If the current entry is already `resumed`, don't pause again: go to Step 5.
+3. Only the reply `resume CR <n>` with the current entry's cycle number continues: set the entry's `state: "resumed"` and `resumedAt`, and `stage: review` and `state: running` in `status.json`, then rerun checks 1–5 above (rewriting `changed-files.txt` and `diff.patch`; rule 1 changes nothing then), then go to Step 5 and use its task exactly as written. The reply `stop` stops with `stopReason: "stopped at checkpoint CR (cycle <n>)"`. Any other reply leaves the checkpoint pending, including `resume CR` with another cycle number (a stale or duplicated resume from an earlier pause), `resume CR` without a number, `resume C0` and `resume C1`: answer it without running a check, an agent or a write, and repeat the line. A `resume CR` message that doesn't answer the line of a pending entry never changes the checkpoint.
+
 ## Step 5 — Independent review
 
 First, if `status.json` has a `checkpoint` with `id: "C0"` whose `state` isn't `resumed`, don't start the reviewer: stop with `stopReason: "checkpoint C0 not resumed"`.
+
+In a CR run, if the current entry of `checkpoint.cycles` isn't `{ cycle: <n>, state: "resumed" }` for this cycle, don't start the reviewer: stop with `stopReason: "checkpoint CR not resumed (cycle <n>)"`.
 
 Delegate to the `workflow-reviewer` subagent. Start a new reviewer every cycle and never give it the implementer's transcript:
 
@@ -172,7 +210,9 @@ Append its final message to `review.md` and record its verdict in `reviewVerdict
 
 ## Step 6 — Deterministic test gates
 
-First, if `status.json` has a `checkpoint` whose `state` isn't `resumed`, don't run any gate: stop with `stopReason: "checkpoint C1 not resumed"`.
+First, if `status.json` has a C1 or C0 `checkpoint` whose `state` isn't `resumed`, don't run any gate: stop with `stopReason: "checkpoint C1 not resumed"`.
+
+In a CR run, if the current entry of `checkpoint.cycles` isn't `{ cycle: <n>, state: "resumed" }` for this cycle, don't run any gate: stop with `stopReason: "checkpoint CR not resumed (cycle <n>)"`.
 
 Run each gate command from the repository root, one per shell call, in this order, even if an earlier one fails. Don't pipe or filter the output, because a pipe can hide the exit code. In PowerShell, read `$LASTEXITCODE` in the same call (for example `npm run typecheck; "exit=$LASTEXITCODE"`). On Windows, use the folder's on-disk casing (see `CLAUDE.md`).
 
@@ -246,6 +286,7 @@ Stop immediately, set `state: stopped`, `stopReason` and the current `stage` in 
 - the correction limit is reached, or a failure repeats;
 - the user replies `stop` at checkpoint C1, or a requested checkpoint C1 wasn't reached or resumed (Steps 5 and 6);
 - the user replies `stop` at checkpoint C0, or a requested checkpoint C0 wasn't resumed before the review (Steps 4 and 5);
+- the user replies `stop` at checkpoint CR, a requested checkpoint CR wasn't resumed for the current cycle before the review or the gates, or its record is inconsistent (Steps 4, 5 and 6);
 - a permission prompt is denied, or the user asks to stop.
 
 When stopping, never reset, revert, stash or delete the work. Leave the working tree and the handoff files as they are for the user to inspect.

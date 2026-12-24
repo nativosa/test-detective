@@ -38,18 +38,33 @@ Planner and reviewer have no tool that writes files or runs commands (`Edit, Wri
 /issue-to-pr docs/requirements/report-json.md
 /issue-to-pr --checkpoint C1 <requirement>
 /issue-to-pr --checkpoint C0 <requirement>
+/issue-to-pr --checkpoint CR <requirement>
 ```
 
 The Skill has `disable-model-invocation: true`, so Claude never starts it on its own; only an explicit `/issue-to-pr` does. It has no `allowed-tools`, so it pre-approves nothing. Write it as a requirement with acceptance criteria where you can. If the requirement deliberately touches an approval-gated area (see Step 3 of the Skill), state that approval in the invocation so it is recorded in `requirement.md`.
 
-The run pauses for you twice (three times with `--checkpoint C1` or `--checkpoint C0`; a run takes at most one checkpoint):
+The run pauses for you twice (three times with `--checkpoint C1` or `--checkpoint C0`, up to five times with `--checkpoint CR`; a run takes at most one checkpoint):
 
 - after plan validation, to approve the plan;
 - with `--checkpoint C0` (failure-recovery experiments only), after the cycle 0 implementation checks and before the independent review; reply `resume C0` or `stop`. On `resume C0` the orchestrator reruns the Step 4 checks, then starts the reviewer with its usual task. Unlike C1, a C0 run doesn't stop on a non-PASS review: the verdict goes to the gates and the correction step as usual;
 - with `--checkpoint C1` (failure-recovery experiments only), after the cycle 0 review PASS and before the gates; reply `resume C1` or `stop`;
+- with `--checkpoint CR` (failure-recovery experiments only), in every cycle (0, 1 and 2), after that cycle's implementation checks and before its review; reply `resume CR <n>` with the cycle number the line shows, or `stop`. See "Checkpoint CR" below;
 - before the commit, push and draft PR.
 
 Expect normal permission prompts in between: handoff file writes, the implementer's edits and the gate commands.
+
+### Checkpoint CR
+
+CR is the recurring form of C0, for experiments that need a pause before each cycle's review, including the corrections. `status.json` records it as `checkpoint: { id: "CR", requestedAt, cycles: [...] }`, with one entry per cycle (`cycle`, `state` = `requested | pending | resumed`, `requestedAt`, `pendingAt`, `resumedAt`). The last entry is the current one.
+
+- **Cycle 0:** Step 1 writes the first entry as `requested`.
+- **Rearm:** Step 4's checks 1–5 run again in each correction (Step 7). Before check 1 of cycle 1 or 2, the orchestrator appends that cycle's `requested` entry, but only if the previous cycle's entry is `resumed`. The checks rerun after a resume change nothing, so each cycle is armed once and paused once. No entry is ever created for a cycle above 2.
+- **Pause:** after checks 1–5 pass, the orchestrator marks the entry `pending`, shows `Checkpoint CR reached (cycle <n>). Implementation checks passed. No review has run for this cycle. Reply resume CR <n> to continue, or stop.` and ends its turn.
+- **Resume:** only `resume CR <n>` for the shown cycle continues. The orchestrator marks the entry `resumed`, reruns checks 1–5, then starts the reviewer with its usual task. A resume with another cycle number (stale or duplicated), without a number, or for C0 or C1 leaves the pause as it is and repeats the line. `stop` stops with `stopped at checkpoint CR (cycle <n>)`.
+- **Guards:** Steps 5 and 6 start no reviewer and run no gate unless the current entry is this cycle's and `resumed` (`checkpoint CR not resumed (cycle <n>)`). Any other combination at the start of the checks (a missing record, a gap, an entry still pending) stops with `checkpoint CR inconsistent`.
+- **Unchanged:** Step 7, its correction limit and its repeated-failure stop. After cycle 2 a failing run still stops with `correction limit reached`. C0, C1 and runs without a checkpoint keep their own rules.
+
+`test:workflow` checks this text statically and runs the design's transition table against a small reference model of the rules. Neither shows that a live session follows them.
 
 ## Handoff files
 
@@ -65,7 +80,7 @@ Each run writes `.workflow/<yyyyMMdd-HHmmss>-<slug>/`. `.workflow/` is gitignore
 | `review.md` | Reviewer report, one section per cycle |
 | `gates.md` | Gate commands, exit codes, node:test totals, failure excerpts and guard results, per cycle |
 | `pr-body.md` | Draft PR description |
-| `status.json` | Run ID, branch, base commit, stage, state, cycle, plan validation, approvals, review verdicts, gate exit codes, guards, stop reason, PR URL, checkpoint (C1 and C0 runs only) |
+| `status.json` | Run ID, branch, base commit, stage, state, cycle, plan validation, approvals, review verdicts, gate exit codes, guards, stop reason, PR URL, checkpoint (C1, C0 and CR runs only) |
 
 The Skill documents the `status.json` fields. Delete old run folders whenever you like; nothing reads them after the run.
 
