@@ -216,6 +216,56 @@ describe('issue-to-pr Skill: checkpoint C1', () => {
   });
 });
 
+describe('issue-to-pr Skill: checkpoint C0', () => {
+  const C0_LINE = 'Checkpoint C0 reached. Implementation checks passed. No review has run. Reply resume C0 to continue, or stop.';
+  const REVIEW_TASK = '> Review cycle <n> of `.workflow/<run-id>/`: requirement.md, plan.md, implementation.md, changed-files.txt and diff.patch (base commit <sha>)<, and gates.md from the previous cycle>. Follow your output format exactly.';
+  const intro = skill.slice(0, skill.indexOf('\n## Policies'));
+
+  test('is opt-in through an exact argument prefix, and every other --checkpoint argument is refused', () => {
+    assert.match(intro, /starts with exactly `--checkpoint C0`/);
+    assert.match(intro, /Any other argument that starts with `--checkpoint` \(anything but this prefix and the C0 prefix below\) is refused before Step 0\./);
+    assert.match(intro, /A run has at most one checkpoint/);
+  });
+
+  test('is recorded only in status.json, with its own id', () => {
+    assert.match(step(1), /in a C0 run, also `checkpoint: \{ id: "C0", state: "requested"/);
+    assert.match(section('Handoff files'), /`checkpoint` exists only in runs that requested C1 or C0/);
+    assert.match(section('Handoff files'), /Its `id` is the requested checkpoint, `C1` or `C0`\./);
+  });
+
+  test('pauses after the cycle 0 implementation checks and before the review, by ending the turn', () => {
+    const impl = step(4);
+    const pause = impl.indexOf('**Checkpoint C0.**');
+    assert.ok(pause > impl.indexOf('5. Look for weakened tests') && pause > impl.indexOf('If the implementer\'s status is BLOCKED'), 'after checks 1–5');
+    assert.match(impl, /\{ id: "C0", state: "requested" \}`, only in cycle 0, and only after checks 1–5 passed/);
+    assert.ok(impl.includes(C0_LINE), 'the fixed checkpoint line');
+    assert.match(impl.slice(pause), /`checkpoint\.state: "pending"`[^\n]*end your turn without another tool call/);
+    assert.ok(!skill.slice(skill.indexOf('\n## Step 5 ')).includes('**Checkpoint C0.**'), 'not after the review');
+  });
+
+  test('resumes only on the exact reply, reruns checks 1–5, then reviews with the unchanged task', () => {
+    const impl = step(4);
+    assert.match(impl, /Only the reply `resume C0` continues: set `checkpoint\.state: "resumed"`[^\n]*then rerun checks 1–5 above \(rewriting `changed-files\.txt` and `diff\.patch`\), then go to Step 5 and use its task exactly as written\./);
+    assert.match(impl, /The reply `stop` stops with `stopReason: "stopped at checkpoint C0"`/);
+    assert.match(impl, /Any other reply leaves the checkpoint pending/);
+    assert.deepEqual(step(5).split('\n').filter((l) => l.startsWith('> ')), [REVIEW_TASK], 'the reviewer task is unchanged');
+  });
+
+  test('Step 5 starts no reviewer while C0 is not resumed, and only C1 stops on a non-PASS verdict', () => {
+    const review = step(5);
+    const guard = review.indexOf("`checkpoint` with `id: \"C0\"` whose `state` isn't `resumed`, don't start the reviewer");
+    assert.ok(guard >= 0 && guard < review.indexOf('Delegate to the `workflow-reviewer` subagent'), 'guard before the delegation');
+    assert.match(review, /stop with `stopReason: "checkpoint C0 not resumed"`/);
+    assert.match(review, /\*\*Checkpoint C1\.\*\* Only in a run whose `status\.json` has `checkpoint` `\{ id: "C1", state: "requested" \}`/);
+    assert.match(review, /a C0 run skips this block/);
+  });
+
+  test('is listed under Stopping and leaves the correction cycle unchanged', () => {
+    assert.match(section('Stopping'), /`stop` at checkpoint C0, or a requested checkpoint C0 wasn't resumed/);
+    assert.doesNotMatch(step(7), /checkpoint|C0/i);
+  });
+});
+
 describe('workflow subagents', async () => {
   const agents = Object.fromEntries(
     await Promise.all(['workflow-planner', 'workflow-implementer', 'workflow-reviewer'].map(async (name) => [name, frontmatter(await read(`.claude/agents/${name}.md`))] as const)),

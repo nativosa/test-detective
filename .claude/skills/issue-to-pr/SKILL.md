@@ -13,7 +13,9 @@ You, the main session, are the **orchestrator**. You don't plan, implement or re
 
 If the requirement is empty, ask the user for it and stop. If it is a path to an existing file, read the requirement from that file.
 
-**Checkpoint C1 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C1` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C1 (Step 5). Any other argument that starts with `--checkpoint` is refused before Step 0. Record the request only in `status.json`, never in `requirement.md` or an agent's task. A run without the prefix never writes `checkpoint` and behaves exactly as without this paragraph.
+**Checkpoint C1 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C1` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C1 (Step 5). Any other argument that starts with `--checkpoint` (anything but this prefix and the C0 prefix below) is refused before Step 0. Record the request only in `status.json`, never in `requirement.md` or an agent's task. A run without the prefix never writes `checkpoint` and behaves exactly as without this paragraph.
+
+**Checkpoint C0 (opt-in, for failure-recovery experiments).** If the argument starts with exactly `--checkpoint C0` followed by a space or a line break, remove that prefix and use the rest as the requirement; the run then pauses at checkpoint C0 (Step 4), after the cycle 0 implementation checks and before the independent review. Record the request the same way as C1: only in `status.json`, never in `requirement.md` or an agent's task. A run has at most one checkpoint: if the rest still starts with `--checkpoint`, refuse it before Step 0. A run with neither prefix behaves exactly as without these two paragraphs.
 
 ## Policies
 
@@ -70,7 +72,7 @@ Each run has its own directory `.workflow/<run-id>/`, where `<run-id>` is `<yyyy
 }
 ```
 
-`requirementSource` is `argument` or `file:<path>`. `approvals` records only what the user actually said yes to. `checkpoint` exists only in runs that requested C1 (see above); leave it out otherwise.
+`requirementSource` is `argument` or `file:<path>`. `approvals` records only what the user actually said yes to. `checkpoint` exists only in runs that requested C1 or C0 (see above); leave it out otherwise. Its `id` is the requested checkpoint, `C1` or `C0`.
 
 ## Step 0 — Preflight
 
@@ -103,7 +105,7 @@ Write `requirement.md`:
 <separate approvals the user gave in the invocation, verbatim, or "None">
 ```
 
-Don't invent criteria the user didn't imply. Write `status.json` with `stage: requirement`; in a C1 run, also `checkpoint: { id: "C1", state: "requested", requestedAt: <now> }`.
+Don't invent criteria the user didn't imply. Write `status.json` with `stage: requirement`; in a C1 run, also `checkpoint: { id: "C1", state: "requested", requestedAt: <now> }`; in a C0 run, also `checkpoint: { id: "C0", state: "requested", requestedAt: <now> }`.
 
 ## Step 2 — Planning
 
@@ -143,7 +145,16 @@ Append its final message to `implementation.md`. Then check the tree yourself; t
 
 If the implementer's status is BLOCKED, stop and report its reason.
 
+**Checkpoint C0.** Only in a run whose `status.json` has `checkpoint` `{ id: "C0", state: "requested" }`, only in cycle 0, and only after checks 1–5 passed:
+
+1. Set `stage: implementation`, `state: awaiting-approval`, `checkpoint.state: "pending"` and `checkpoint.pendingAt` in `status.json`. Then show exactly this line and end your turn without another tool call:
+
+   `Checkpoint C0 reached. Implementation checks passed. No review has run. Reply resume C0 to continue, or stop.`
+2. Only the reply `resume C0` continues: set `checkpoint.state: "resumed"`, `checkpoint.resumedAt`, `stage: review` and `state: running` in `status.json`, then rerun checks 1–5 above (rewriting `changed-files.txt` and `diff.patch`), then go to Step 5 and use its task exactly as written. The reply `stop` stops with `stopReason: "stopped at checkpoint C0"`. Any other reply leaves the checkpoint pending: answer it without running a check, an agent or a write, and repeat the line.
+
 ## Step 5 — Independent review
+
+First, if `status.json` has a `checkpoint` with `id: "C0"` whose `state` isn't `resumed`, don't start the reviewer: stop with `stopReason: "checkpoint C0 not resumed"`.
 
 Delegate to the `workflow-reviewer` subagent. Start a new reviewer every cycle and never give it the implementer's transcript:
 
@@ -151,7 +162,7 @@ Delegate to the `workflow-reviewer` subagent. Start a new reviewer every cycle a
 
 Append its final message to `review.md` and record its verdict in `reviewVerdicts`. A BLOCKED verdict stops the workflow.
 
-**Checkpoint C1.** Only in a run whose `status.json` has `checkpoint.state: "requested"`, and only in cycle 0:
+**Checkpoint C1.** Only in a run whose `status.json` has `checkpoint` `{ id: "C1", state: "requested" }`, and only in cycle 0 (a C0 run skips this block, so its review verdict goes to Steps 6 and 7 as usual):
 
 1. If the verdict is not PASS, stop with `stopReason: "checkpoint C1 not reached: cycle 0 review <verdict>"`.
 2. Otherwise, after `review.md` is saved and the verdict recorded, set `stage: review`, `state: awaiting-approval`, `checkpoint.state: "pending"` and `checkpoint.pendingAt`. Then show exactly this line and end your turn without another tool call:
@@ -234,6 +245,7 @@ Stop immediately, set `state: stopped`, `stopReason` and the current `stage` in 
 - a guard changed during the gates;
 - the correction limit is reached, or a failure repeats;
 - the user replies `stop` at checkpoint C1, or a requested checkpoint C1 wasn't reached or resumed (Steps 5 and 6);
+- the user replies `stop` at checkpoint C0, or a requested checkpoint C0 wasn't resumed before the review (Steps 4 and 5);
 - a permission prompt is denied, or the user asks to stop.
 
 When stopping, never reset, revert, stash or delete the work. Leave the working tree and the handoff files as they are for the user to inspect.

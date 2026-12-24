@@ -37,13 +37,15 @@ Planner and reviewer have no tool that writes files or runs commands (`Edit, Wri
 /issue-to-pr Add a --json flag to `npm run eval -- report` that prints summary.json to stdout
 /issue-to-pr docs/requirements/report-json.md
 /issue-to-pr --checkpoint C1 <requirement>
+/issue-to-pr --checkpoint C0 <requirement>
 ```
 
 The Skill has `disable-model-invocation: true`, so Claude never starts it on its own; only an explicit `/issue-to-pr` does. It has no `allowed-tools`, so it pre-approves nothing. Write it as a requirement with acceptance criteria where you can. If the requirement deliberately touches an approval-gated area (see Step 3 of the Skill), state that approval in the invocation so it is recorded in `requirement.md`.
 
-The run pauses for you twice (three times with `--checkpoint C1`):
+The run pauses for you twice (three times with `--checkpoint C1` or `--checkpoint C0`; a run takes at most one checkpoint):
 
 - after plan validation, to approve the plan;
+- with `--checkpoint C0` (failure-recovery experiments only), after the cycle 0 implementation checks and before the independent review; reply `resume C0` or `stop`. On `resume C0` the orchestrator reruns the Step 4 checks, then starts the reviewer with its usual task. Unlike C1, a C0 run doesn't stop on a non-PASS review: the verdict goes to the gates and the correction step as usual;
 - with `--checkpoint C1` (failure-recovery experiments only), after the cycle 0 review PASS and before the gates; reply `resume C1` or `stop`;
 - before the commit, push and draft PR.
 
@@ -63,7 +65,7 @@ Each run writes `.workflow/<yyyyMMdd-HHmmss>-<slug>/`. `.workflow/` is gitignore
 | `review.md` | Reviewer report, one section per cycle |
 | `gates.md` | Gate commands, exit codes, node:test totals, failure excerpts and guard results, per cycle |
 | `pr-body.md` | Draft PR description |
-| `status.json` | Run ID, branch, base commit, stage, state, cycle, plan validation, approvals, review verdicts, gate exit codes, guards, stop reason, PR URL, checkpoint (C1 runs only) |
+| `status.json` | Run ID, branch, base commit, stage, state, cycle, plan validation, approvals, review verdicts, gate exit codes, guards, stop reason, PR URL, checkpoint (C1 and C0 runs only) |
 
 The Skill documents the `status.json` fields. Delete old run folders whenever you like; nothing reads them after the run.
 
@@ -112,6 +114,7 @@ No branch protection is configured on `main` (verified: the API answers "Branch 
   - a changed guard;
   - a denied permission prompt.
 - **Corrections** happen only when a gate fails or the review returns CHANGES_REQUIRED. The implementer gets only the failing gate excerpts and blocker or major findings; minor findings go into the PR description. There are at most two correction cycles. A correction that leaves the same tests failing, or a repeated blocker finding, stops early as a repeated failure.
+- **Not handled explicitly:** a CHANGES_REQUIRED review with only minor findings while every gate passes. Step 7 would start a correction, but it has no failing gate and no blocker or major finding to list. The Skill doesn't define a stop for this case, so whatever the orchestrator does is observed behavior, not a designed outcome.
 - **Outward actions** (commit, push, `gh pr create --draft`) need explicit approval in Step 8. A push or PR failure is reported with its exact error. The workflow never merges, marks a PR ready, or deploys.
 
 ## Current limitations
